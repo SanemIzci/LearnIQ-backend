@@ -206,7 +206,7 @@ class TeacherObservationControllerIntegrationTest {
         UpdateObservationRequest request = new UpdateObservationRequest();
         request.setContent("Güncellenmiş içerik minimum uzunlukta");
 
-        when(observationService.update(any(), eq(obsId), any()))
+        when(observationService.update(any(), any(), eq(obsId), any()))
                 .thenReturn(sampleResponse(obsId, teacherId, UUID.randomUUID()));
 
         mockMvc.perform(put("/api/v1/teachers/me/observations/{id}", obsId)
@@ -224,7 +224,7 @@ class TeacherObservationControllerIntegrationTest {
         UUID teacherId = UUID.randomUUID();
         UUID obsId     = UUID.randomUUID();
 
-        doNothing().when(observationService).delete(any(), eq(obsId));
+        doNothing().when(observationService).delete(any(), any(), eq(obsId));
 
         mockMvc.perform(delete("/api/v1/teachers/me/observations/{id}", obsId)
                         .header("X-User-Id", teacherId.toString())

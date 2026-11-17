@@ -264,7 +264,9 @@ public class TeacherAnalyticsService {
                     classroomIds.toArray());
 
             if (candidateExams.isEmpty()) {
-                throw new IllegalArgumentException("No common exam results found to compare the specified classrooms.");
+                return ClassroomComparisonResponse.builder()
+                        .classrooms(Collections.emptyList())
+                        .build();
             }
             examSummary = candidateExams.get(0);
             examId = examSummary.getId();

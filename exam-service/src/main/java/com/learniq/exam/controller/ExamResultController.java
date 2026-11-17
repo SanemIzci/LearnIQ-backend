@@ -35,6 +35,7 @@ public class ExamResultController {
         return ResponseEntity.status(HttpStatus.CREATED).build();
     }
 
+    @org.springframework.transaction.annotation.Transactional(readOnly = true)
     @GetMapping
     public ResponseEntity<?> getResultsByStatus(
             @PathVariable UUID examId,
@@ -56,9 +57,12 @@ public class ExamResultController {
                     safePage, safeSize, org.springframework.data.domain.Sort.by(org.springframework.data.domain.Sort.Direction.DESC, "createdAt"));
             org.springframework.data.domain.Page<StudentExamResult> resultPage =
                     studentExamResultRepository.findByExamIdAndStatus(examId, status, pageable);
+            examResultService.enrichWithStudentDetails(tenantId, resultPage.getContent());
             return ResponseEntity.ok(com.learniq.common.api.PageResponse.from(resultPage));
         }
-        return ResponseEntity.ok(studentExamResultRepository.findByExamIdAndStatus(examId, status));
+        java.util.List<StudentExamResult> list = studentExamResultRepository.findByExamIdAndStatus(examId, status);
+        examResultService.enrichWithStudentDetails(tenantId, list);
+        return ResponseEntity.ok(list);
     }
 
     @PostMapping("/{resultId}/approve")

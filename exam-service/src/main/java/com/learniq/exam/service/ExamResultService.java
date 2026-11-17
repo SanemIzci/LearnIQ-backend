@@ -23,6 +23,7 @@ import org.springframework.http.HttpStatus;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 
@@ -174,5 +175,51 @@ public class ExamResultService {
         result.setReviewedAt(LocalDateTime.now());
         result.setRejectionReason(reason);
         studentExamResultRepository.save(result);
+    }
+
+    public void enrichWithStudentDetails(String tenantId, List<StudentExamResult> results) {
+        if (results == null || results.isEmpty()) {
+            return;
+        }
+        Set<UUID> studentIds = results.stream()
+                .map(StudentExamResult::getStudentId)
+                .filter(java.util.Objects::nonNull)
+                .collect(java.util.stream.Collectors.toSet());
+        if (studentIds.isEmpty()) {
+            return;
+        }
+
+        String effectiveTenant = tenantId != null && !tenantId.isBlank()
+                ? tenantId
+                : TenantContext.getCurrentTenant();
+        if (effectiveTenant == null || effectiveTenant.isBlank()) {
+            return;
+        }
+
+        String schema = TenantSchemaValidator.requireValid(effectiveTenant);
+        String inSql = String.join(",", java.util.Collections.nCopies(studentIds.size(), "?"));
+        String sql = "SELECT id, username, full_name FROM %s.users WHERE id IN (%s)".formatted(schema, inSql);
+
+        java.util.Map<UUID, String[]> userMap = new java.util.HashMap<>();
+        try {
+            jdbcTemplate.query(sql, rs -> {
+                UUID id = UUID.fromString(rs.getString("id"));
+                String username = rs.getString("username");
+                String fullName = rs.getString("full_name");
+                userMap.put(id, new String[]{username, fullName});
+            }, studentIds.toArray());
+        } catch (Exception e) {
+            return;
+        }
+
+        for (StudentExamResult r : results) {
+            String[] userInfo = userMap.get(r.getStudentId());
+            if (userInfo != null) {
+                String username = userInfo[0];
+                String fullName = userInfo[1];
+                r.setStudentName(fullName != null && !fullName.isBlank() ? fullName : username);
+                r.setStudentUsername(username);
+            }
+        }
     }
 }

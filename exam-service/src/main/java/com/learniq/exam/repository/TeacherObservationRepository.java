@@ -17,6 +17,9 @@ public interface TeacherObservationRepository extends JpaRepository<TeacherObser
     /** Belirli sınıfa ait öğretmen notları */
     List<TeacherObservation> findByTeacherIdAndClassroomIdOrderByCreatedAtDesc(UUID teacherId, UUID classroomId);
 
+    /** Belirli sınıfa ait tüm öğretmen notları (Admin, Rehberlik ve Branş Öğretmenleri için) */
+    List<TeacherObservation> findByClassroomIdOrderByCreatedAtDesc(UUID classroomId);
+
     /** Sahiplik doğrulamalı tekil sorgu */
     Optional<TeacherObservation> findByIdAndTeacherId(UUID id, UUID teacherId);
 }

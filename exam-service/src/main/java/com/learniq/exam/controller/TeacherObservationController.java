@@ -97,7 +97,7 @@ public class TeacherObservationController {
 
         requireTeacherOrAdmin(role);
         UUID teacherId = parseUuid(userId);
-        return ResponseEntity.ok(observationService.update(teacherId, id, request));
+        return ResponseEntity.ok(observationService.update(teacherId, role, id, request));
     }
 
     // ── Delete ───────────────────────────────────────────────────────────────
@@ -110,7 +110,7 @@ public class TeacherObservationController {
 
         requireTeacherOrAdmin(role);
         UUID teacherId = parseUuid(userId);
-        observationService.delete(teacherId, id);
+        observationService.delete(teacherId, role, id);
         return ResponseEntity.noContent().build();
     }
 

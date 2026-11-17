@@ -26,13 +26,25 @@ public class StudentSubjectResult {
     @Column(name = "student_id", nullable = false)
     private UUID studentId;
 
+    @com.fasterxml.jackson.annotation.JsonIgnore
     @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "exam_id", nullable = false)
     private Exam exam;
 
+    @com.fasterxml.jackson.annotation.JsonIgnore
     @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "subject_id", nullable = false)
     private Subject subject;
+
+    @com.fasterxml.jackson.annotation.JsonProperty("examId")
+    public UUID getExamId() {
+        return exam != null ? exam.getId() : null;
+    }
+
+    @com.fasterxml.jackson.annotation.JsonProperty("subjectId")
+    public UUID getSubjectId() {
+        return subject != null ? subject.getId() : null;
+    }
 
     @Column(name = "correct_count", nullable = false)
     @Builder.Default

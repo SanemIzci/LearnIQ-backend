@@ -125,7 +125,7 @@ class TeacherObservationServiceTest {
                 .build();
 
         doNothing().when(accessControlService).validateClassroomAccess(any(), any(), any(), any());
-        when(observationRepository.findByTeacherIdAndClassroomIdOrderByCreatedAtDesc(teacherId, classroomId))
+        when(observationRepository.findByClassroomIdOrderByCreatedAtDesc(classroomId))
                 .thenReturn(List.of(obs));
 
         List<ObservationResponse> result = observationService.listByClassroom(tenantId, teacherId, role, classroomId);

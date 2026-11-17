@@ -22,5 +22,7 @@ public interface StudentSubjectResultRepository extends JpaRepository<StudentSub
     List<StudentSubjectResult> findByStudentIdAndExamId(@Param("studentId") UUID studentId,
                                                         @Param("examId") UUID examId);
 
-    void deleteByExamIdAndStudentId(UUID examId, UUID studentId);
+    @org.springframework.data.jpa.repository.Modifying
+    @Query("DELETE FROM StudentSubjectResult r WHERE r.exam.id = :examId AND r.studentId = :studentId")
+    void deleteByExamIdAndStudentId(@Param("examId") UUID examId, @Param("studentId") UUID studentId);
 }

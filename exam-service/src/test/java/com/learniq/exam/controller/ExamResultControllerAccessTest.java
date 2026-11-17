@@ -122,6 +122,27 @@ class ExamResultControllerAccessTest {
     }
 
     @Test
+    @DisplayName("GET results with content and pageable")
+    void getResultsByStatus_withContent() throws Exception {
+        com.learniq.exam.domain.StudentExamResult res = com.learniq.exam.domain.StudentExamResult.builder()
+                .id(UUID.randomUUID())
+                .studentId(UUID.randomUUID())
+                .exam(com.learniq.exam.domain.Exam.builder().id(EXAM_ID).build())
+                .totalScore(java.math.BigDecimal.valueOf(89.5))
+                .status(com.learniq.exam.domain.StudentExamResult.ResultStatus.SUBMITTED)
+                .build();
+
+        when(studentExamResultRepository.findByExamIdAndStatus(eq(EXAM_ID), any(), any()))
+                .thenReturn(new org.springframework.data.domain.PageImpl<>(java.util.List.of(res)));
+
+        mockMvc.perform(get("/api/v1/exams/{examId}/results?status=SUBMITTED&page=0&size=15", EXAM_ID)
+                        .header("X-Tenant-Id", "akademi_1")
+                        .header("X-User-Id", TEACHER_ID.toString())
+                        .header("X-User-Role", "ADMIN"))
+                .andExpect(status().isOk());
+    }
+
+    @Test
     @DisplayName("GET results - atanmamış TEACHER 403 alır, repository çağrılmaz")
     void getResultsByStatus_unassignedTeacher_forbidden() throws Exception {
         doThrow(new ResponseStatusException(FORBIDDEN, "You do not have access to this exam"))

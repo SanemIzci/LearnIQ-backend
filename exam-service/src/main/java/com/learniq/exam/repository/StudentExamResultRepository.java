@@ -22,12 +22,17 @@ public interface StudentExamResultRepository extends JpaRepository<StudentExamRe
             """)
     List<StudentExamResult> findByStudentIdOrderByExamDateAsc(@Param("studentId") UUID studentId);
 
-    java.util.Optional<StudentExamResult> findByExamIdAndStudentId(UUID examId, UUID studentId);
+    @Query("SELECT r FROM StudentExamResult r WHERE r.exam.id = :examId AND r.studentId = :studentId")
+    java.util.Optional<StudentExamResult> findByExamIdAndStudentId(@Param("examId") UUID examId, @Param("studentId") UUID studentId);
 
-    List<StudentExamResult> findByExamIdAndStatus(UUID examId, StudentExamResult.ResultStatus status);
+    @Query("SELECT r FROM StudentExamResult r WHERE r.exam.id = :examId AND r.status = :status")
+    List<StudentExamResult> findByExamIdAndStatus(@Param("examId") UUID examId, @Param("status") StudentExamResult.ResultStatus status);
 
+    @Query(value = "SELECT r FROM StudentExamResult r WHERE r.exam.id = :examId AND r.status = :status",
+           countQuery = "SELECT count(r) FROM StudentExamResult r WHERE r.exam.id = :examId AND r.status = :status")
     org.springframework.data.domain.Page<StudentExamResult> findByExamIdAndStatus(
-            UUID examId, StudentExamResult.ResultStatus status, org.springframework.data.domain.Pageable pageable);
+            @Param("examId") UUID examId, @Param("status") StudentExamResult.ResultStatus status, org.springframework.data.domain.Pageable pageable);
 
-    List<StudentExamResult> findByExamIdAndStatusOrderByTotalScoreDesc(UUID examId, StudentExamResult.ResultStatus status);
+    @Query("SELECT r FROM StudentExamResult r WHERE r.exam.id = :examId AND r.status = :status ORDER BY r.totalScore DESC")
+    List<StudentExamResult> findByExamIdAndStatusOrderByTotalScoreDesc(@Param("examId") UUID examId, @Param("status") StudentExamResult.ResultStatus status);
 }
