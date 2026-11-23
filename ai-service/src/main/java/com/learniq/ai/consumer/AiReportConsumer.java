@@ -6,7 +6,9 @@ import com.learniq.ai.service.ReportGenerationService;
 import com.learniq.common.event.AiReportRequestedEvent;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.messaging.handler.annotation.Payload;
 import org.springframework.stereotype.Component;
 
 import java.util.Map;
@@ -36,28 +38,29 @@ public class AiReportConsumer {
      * Handles on-demand exam AI report generation (Yol A)
      */
     @KafkaListener(topics = "ai-requests-topic", groupId = "ai-service-group")
-    public void consumeExamReportRequest(Object eventObj) {
-        log.info("Received on-demand exam AI report request: {}", eventObj);
+    public void consumeExamReportRequest(@Payload Object eventObj) {
+        Object payload = (eventObj instanceof ConsumerRecord<?, ?> record) ? record.value() : eventObj;
+        log.info("Received on-demand exam AI report request: {}", payload);
+        Map<String, Object> event = null;
         try {
-            Map<String, Object> event;
-            if (eventObj instanceof String s) {
+            if (payload instanceof String s) {
                 event = objectMapper.readValue(s, new TypeReference<>() {});
-            } else if (eventObj instanceof Map<?, ?> m) {
+            } else if (payload instanceof Map<?, ?> m) {
                 @SuppressWarnings("unchecked")
                 Map<String, Object> casted = (Map<String, Object>) m;
                 event = casted;
             } else {
-                event = objectMapper.convertValue(eventObj, new TypeReference<>() {});
+                event = objectMapper.convertValue(payload, new TypeReference<>() {});
             }
             reportGenerationService.generateAndSaveExamReport(event);
         } catch (Exception e) {
-            log.error("Failed to generate on-demand AI exam report: {}", eventObj, e);
+            log.error("Failed to generate on-demand AI exam report: {}", payload, e);
             try {
-                if (eventObj instanceof Map<?, ?> m) {
+                if (event != null) {
                     reportGenerationService.publishFailedEvent(
-                            (String) m.get("reportId"),
-                            (String) m.get("studentId"),
-                            (String) m.get("tenantId"),
+                            (String) event.get("reportId"),
+                            (String) event.get("studentId"),
+                            (String) event.get("tenantId"),
                             "Rapor oluşturulamadı.");
                 }
             } catch (Exception ex) {

@@ -97,6 +97,23 @@ class AiReportConsumerTest {
         assertDoesNotThrow(() -> aiReportConsumer.consumeExamReportRequest(new HashMap<>(Map.of("reportId", "1"))));
     }
 
+    @Test
+    @DisplayName("consumeExamReportRequest - ConsumerRecord zarfından Map payload'u çıkarır")
+    void consumeExamReportRequest_consumerRecordPayload_unwrapsValue() {
+        Map<String, Object> event = Map.of(
+                "reportId", "36cdaeb9-ce1b-4973-aadc-a4df8c6e8c7c",
+                "studentId", "a1000000-0000-0000-0000-000000000001",
+                "tenantId", "sani_egitim",
+                "payloadData", "Total:89.50"
+        );
+        org.apache.kafka.clients.consumer.ConsumerRecord<String, Object> record =
+                new org.apache.kafka.clients.consumer.ConsumerRecord<>("ai-requests-topic", 0, 0L, null, event);
+
+        aiReportConsumer.consumeExamReportRequest(record);
+
+        verify(reportGenerationService).generateAndSaveExamReport(event);
+    }
+
     static class Payload {
         public String reportId = "1";
         public String studentId = "2";

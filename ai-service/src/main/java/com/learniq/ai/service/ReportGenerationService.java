@@ -123,14 +123,14 @@ public class ReportGenerationService {
 
     private String buildExamPrompt(String studentId, String payloadData) {
         StringBuilder sb = new StringBuilder();
-        sb.append("You are an expert academic advisor and test coach. ");
-        sb.append("Analyze the following student's single exam result and performance breakdown:\n\n");
-        sb.append("Student ID: ").append(studentId).append("\n");
-        sb.append("Performance Data: ").append(payloadData).append("\n\n");
-        sb.append("Please provide an encouraging, actionable, and analytical feedback report in Markdown:\n");
-        sb.append("1. **Executive Summary**: 1-2 sentences summarizing performance and standing.\n");
-        sb.append("2. **Subject Breakdown**: Strengths, weaknesses, and key improvement areas.\n");
-        sb.append("3. **Actionable Study Plan**: Concrete study advice for upcoming exams.\n");
+        sb.append("Sen uzman bir akademik danışman ve sınav koçusun. ");
+        sb.append("Öğrencinin aşağıdaki deneme sınavı sonucunu ve ders bazlı performans dağılımını analiz et:\n\n");
+        sb.append("Performans Verisi: ").append(payloadData).append("\n\n");
+        sb.append("Lütfen tamamen TÜRKÇE ve Markdown formatında, motive edici, somut ve analitik bir geri bildirim raporu hazırla (Öğrenci ID gibi teknik kimlikleri raporda asla gösterme):\n");
+        sb.append("ÖNEMLİ KURAL: Dersler arası başarı karşılaştırması yaparken (en güçlü / en zayıf ders belirlerken) ASLA yalnızca ham netleri karşılaştırma; her dersin soru sayısı farklıdır (ör. 20 soruda 16 net = %80 başarı, 40 soruda 28 net = %70 başarıdan daha yüksektir). Mutlaka soru sayısına oranlanmış **başarı yüzdesini (%)** esas al ve her derste net + soru sayısı + başarı yüzdesini birlikte belirt.\n");
+        sb.append("1. **Genel Değerlendirme**: Genel başarı ve yüzdelik dilim hakkında 1-2 cümlelik özet.\n");
+        sb.append("2. **Ders Bazlı Analiz**: Güçlü yönler, geliştirilmesi gereken dersler ve doğru/yanlış dengesi.\n");
+        sb.append("3. **Eylem Planı ve Çalışma Önerileri**: Gelecek denemeler için somut çalışma ve net artırma tavsiyeleri.\n");
         return sb.toString();
     }
 
@@ -138,12 +138,7 @@ public class ReportGenerationService {
         if (content == null || content.isBlank()) {
             return "Rapor hazırlandı.";
         }
-        return content.lines()
-                .map(String::trim)
-                .filter(line -> !line.isBlank() && !line.startsWith("#") && !line.startsWith("*"))
-                .findFirst()
-                .map(line -> line.length() > 250 ? line.substring(0, 247) + "..." : line)
-                .orElse("Deneme sınavı başarıyla analiz edildi.");
+        return content.strip();
     }
 
     private String buildPrompt(StudentTrendReportDto trendData) {

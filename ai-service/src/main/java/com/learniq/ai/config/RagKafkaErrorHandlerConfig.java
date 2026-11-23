@@ -36,8 +36,28 @@ public class RagKafkaErrorHandlerConfig {
     @Bean
     public KafkaTemplate<String, Object> dltKafkaTemplate(KafkaProperties kafkaProperties) {
         Map<String, Object> props = kafkaProperties.buildProducerProperties(null);
+        StringSerializer stringSerializer = new StringSerializer();
+        JsonSerializer<Object> jsonSerializer = new JsonSerializer<>();
+        jsonSerializer.setAddTypeInfo(false);
+        org.apache.kafka.common.serialization.Serializer<Object> smartSerializer = new org.apache.kafka.common.serialization.Serializer<>() {
+            @Override
+            public byte[] serialize(String topic, Object data) {
+                if (data == null) return null;
+                if (data instanceof String s) return stringSerializer.serialize(topic, s);
+                if (data instanceof byte[] b) return b;
+                return jsonSerializer.serialize(topic, data);
+            }
+
+            @Override
+            public byte[] serialize(String topic, org.apache.kafka.common.header.Headers headers, Object data) {
+                if (data == null) return null;
+                if (data instanceof String s) return stringSerializer.serialize(topic, headers, s);
+                if (data instanceof byte[] b) return b;
+                return jsonSerializer.serialize(topic, headers, data);
+            }
+        };
         DefaultKafkaProducerFactory<String, Object> producerFactory =
-                new DefaultKafkaProducerFactory<>(props, new StringSerializer(), new JsonSerializer<>());
+                new DefaultKafkaProducerFactory<>(props, stringSerializer, smartSerializer);
         return new KafkaTemplate<>(producerFactory);
     }
 

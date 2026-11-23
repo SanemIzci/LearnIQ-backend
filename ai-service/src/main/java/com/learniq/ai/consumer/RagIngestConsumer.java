@@ -142,6 +142,9 @@ public class RagIngestConsumer {
     // ── Helpers ──────────────────────────────────────────────────────────────
 
     private Map<String, Object> toEventMap(Object message) {
+        if (message instanceof org.apache.kafka.clients.consumer.ConsumerRecord<?, ?> record) {
+            message = record.value();
+        }
         if (message instanceof String s) {
             try {
                 return objectMapper.readValue(s, new TypeReference<>() {});

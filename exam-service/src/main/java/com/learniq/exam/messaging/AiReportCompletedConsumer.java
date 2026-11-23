@@ -29,7 +29,11 @@ public class AiReportCompletedConsumer {
     public void consume(String message) {
         log.info("AI Service'den rapor tamamlandı eventi alındı: {}", message);
         try {
-            Map<String, Object> event = objectMapper.readValue(message, new TypeReference<>() {});
+            String normalizedJson = message != null ? message.trim() : "";
+            if (normalizedJson.startsWith("\"") && normalizedJson.endsWith("\"")) {
+                normalizedJson = objectMapper.readValue(normalizedJson, String.class);
+            }
+            Map<String, Object> event = objectMapper.readValue(normalizedJson, new TypeReference<>() {});
             
             String reportIdStr = (String) event.get("reportId");
             if (reportIdStr == null) {
