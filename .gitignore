@@ -36,6 +36,8 @@ Thumbs.db
 # ========================
 # Environment & Secrets
 # ========================
+LOCAL_ACCOUNTS.md
+*.local.md
 .env
 *.env
 *.env.local
