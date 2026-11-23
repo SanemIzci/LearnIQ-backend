@@ -68,7 +68,14 @@ public final class FactDocumentFactory {
                 .append(row.subjectName())
                 .append(" dersi, ").append(row.examTitle()).append(" denemesi (")
                 .append(formatDate(row.examDate())).append(").\n");
-        content.append("Sınıf ortalama net: ").append(formatValue(row.avgNet())).append(".\n");
+        java.math.BigDecimal successRate = calculateSuccessRate(row.avgNet(), row.questionCount());
+        if (row.questionCount() != null && row.questionCount() > 0 && successRate != null) {
+            content.append("Sınıf ortalama net: ").append(formatValue(row.avgNet()))
+                    .append(" / ").append(row.questionCount()).append(" soru (Başarı oranı: %")
+                    .append(formatValue(successRate)).append(").\n");
+        } else {
+            content.append("Sınıf ortalama net: ").append(formatValue(row.avgNet())).append(".\n");
+        }
 
         if (row.deltaFromPrevious() != null && row.previousExamTitle() != null && !row.previousExamTitle().isBlank()) {
             content.append("Bir önceki denemeye (").append(row.previousExamTitle())
@@ -97,6 +104,8 @@ public final class FactDocumentFactory {
         metadata.put("subjectName", row.subjectName());
         metadata.put("examTitle", row.examTitle());
         metadata.put("avgNet", row.avgNet());
+        metadata.put("questionCount", row.questionCount());
+        metadata.put("successRate", successRate);
         metadata.put("avgScore", row.avgScore());
         metadata.put("deltaFromPrevious", row.deltaFromPrevious());
         metadata.put("trendDirection", row.trendDirection());
@@ -182,7 +191,22 @@ public final class FactDocumentFactory {
             java.math.BigDecimal participationRate,
             java.math.BigDecimal deltaFromPrevious,
             String trendDirection,
-            LocalDateTime calculatedAt) {}
+            LocalDateTime calculatedAt,
+            Integer questionCount) {
+        /** Geriye dönük uyumlu kurucu (soru sayısı belirtilmeden). */
+        public ClassAnalysisFactRow(
+                String tenantId, UUID classroomId, UUID subjectId, UUID examId,
+                String classroomName, String subjectName, String examTitle,
+                LocalDate examDate, String previousExamTitle,
+                java.math.BigDecimal avgNet, java.math.BigDecimal avgScore,
+                int studentCount, int expectedStudentCount,
+                java.math.BigDecimal participationRate, java.math.BigDecimal deltaFromPrevious,
+                String trendDirection, LocalDateTime calculatedAt) {
+            this(tenantId, classroomId, subjectId, examId, classroomName, subjectName, examTitle,
+                    examDate, previousExamTitle, avgNet, avgScore, studentCount, expectedStudentCount,
+                    participationRate, deltaFromPrevious, trendDirection, calculatedAt, null);
+        }
+    }
 
     /** teacher_observations + isim zenginleştirmesi içeren gözlem satırı. */
     public record ObservationRow(
@@ -199,6 +223,14 @@ public final class FactDocumentFactory {
             LocalDateTime createdAt) {}
 
     // ── Formatting helpers ──────────────────────────────────────────────────
+
+    private static java.math.BigDecimal calculateSuccessRate(java.math.BigDecimal avgNet, Integer questionCount) {
+        if (avgNet == null || questionCount == null || questionCount <= 0) {
+            return null;
+        }
+        return avgNet.multiply(java.math.BigDecimal.valueOf(100))
+                .divide(java.math.BigDecimal.valueOf(questionCount), 2, java.math.RoundingMode.HALF_UP);
+    }
 
     /** BigDecimal/Double → nokta ondalık ayraçlı tutarlı temsil (LLM'e ham değer olarak gider). */
     private static String formatValue(Number value) {

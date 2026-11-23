@@ -38,10 +38,10 @@ public class IngestionService {
     private final JdbcTemplate jdbcTemplate;
     private final RagMetrics ragMetrics;
 
-    @Value("${rag.embedding.model-sig:text-embedding-3-small@1536}")
+    @Value("${rag.embedding.model-sig:gemini-embedding-001@768}")
     private String embeddingModelSig;
 
-    @Value("${rag.embedding.dimensions:1536}")
+    @Value("${rag.embedding.dimensions:768}")
     private Integer embeddingDims;
 
     // ── CLASS_ANALYSIS_COMPLETED ─────────────────────────────────────────────
@@ -53,6 +53,7 @@ public class IngestionService {
 
     public void ingestClassAnalysis(String tenantSchema, UUID examId, UUID classroomId, long aggregateVersion) {
         tenantSchemaService.switchTo(tenantSchema);
+        ragDocumentRepository.ensureEmbeddingColumn(tenantSchema, embeddingDims);
 
         List<Map<String, Object>> trendRows = jdbcTemplateTrendRows(tenantSchema, examId, classroomId);
         if (trendRows.isEmpty()) {
@@ -87,7 +88,8 @@ public class IngestionService {
                     toBigDecimal(row.get("participation_rate")),
                     toBigDecimal(row.get("delta_from_previous")),
                     (String) row.get("trend_direction"),
-                    toLocalDateTime(row.get("calculated_at")));
+                    toLocalDateTime(row.get("calculated_at")),
+                    row.get("question_count") != null ? toInt(row.get("question_count")) : null);
 
             FactDocumentFactory.FactDocument doc = FactDocumentFactory.classAnalysisFact(factRow);
 
@@ -113,6 +115,7 @@ public class IngestionService {
 
     public void ingestObservation(String tenantSchema, UUID observationId, long aggregateVersion) {
         tenantSchemaService.switchTo(tenantSchema);
+        ragDocumentRepository.ensureEmbeddingColumn(tenantSchema, embeddingDims);
 
         Map<String, Object> obs;
         try {
@@ -244,10 +247,13 @@ public class IngestionService {
                        cst.participation_rate,
                        cst.delta_from_previous,
                        cst.trend_direction,
-                       cst.calculated_at
+                       cst.calculated_at,
+                       r.question_count
                 FROM %1$s.class_subject_trends cst
                 JOIN %1$s.subjects s ON s.id = cst.subject_id
                 JOIN %1$s.exams e ON e.id = cst.exam_id
+                LEFT JOIN %1$s.exam_type_subject_rules r
+                       ON r.exam_type = e.exam_type AND r.subject_id = cst.subject_id
                 WHERE cst.classroom_id = ? AND cst.exam_id = ?
                 ORDER BY s.name
                 """.formatted(TenantSchemaValidator.requireValid(tenantSchema)),

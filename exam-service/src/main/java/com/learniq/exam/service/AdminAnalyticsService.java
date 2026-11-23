@@ -30,7 +30,7 @@ public class AdminAnalyticsService {
     public AdminDashboardResponse getDashboard(String tenantId) {
         String schema = schema(tenantId);
         List<ClassroomAdminSummary> rows = jdbcTemplate.query(
-                DASHBOARD_SQL.formatted(schema, schema, schema, schema, schema, schema, schema, schema, schema, schema, schema),
+                DASHBOARD_SQL.formatted(schema),
                 (rs, i) -> {
                     ClassroomAdminSummary s = new ClassroomAdminSummary();
                     s.setClassroomId((UUID) rs.getObject("classroom_id"));
@@ -130,9 +130,20 @@ public class AdminAnalyticsService {
     private static final String DASHBOARD_SQL = """
             WITH latest AS (
                 SELECT DISTINCT ON (t.classroom_id) t.classroom_id, t.exam_id
-                FROM %s.class_subject_trends t
-                JOIN %s.exams e ON e.id = t.exam_id
+                FROM %1$s.class_subject_trends t
+                JOIN %1$s.exams e ON e.id = t.exam_id
                 ORDER BY t.classroom_id, e.exam_date DESC, t.exam_id DESC
+            ),
+            scored AS (
+                SELECT t.classroom_id, t.exam_id, s.name AS subject_name, t.avg_net,
+                       CASE WHEN r.question_count IS NOT NULL AND r.question_count > 0
+                            THEN t.avg_net / r.question_count
+                            ELSE t.avg_net END AS rank_metric
+                FROM %1$s.class_subject_trends t
+                JOIN %1$s.subjects s ON s.id = t.subject_id
+                JOIN %1$s.exams e ON e.id = t.exam_id
+                LEFT JOIN %1$s.exam_type_subject_rules r
+                       ON r.exam_type = e.exam_type AND r.subject_id = t.subject_id
             )
             SELECT l.classroom_id,
                    c.name AS classroom_name,
@@ -141,31 +152,25 @@ public class AdminAnalyticsService {
                    e.exam_date AS latest_exam_date,
                    ROUND(AVG(t.avg_net), 2) AS avg_net,
                    ROUND(AVG(t.participation_rate), 2) AS participation_rate,
-                   (SELECT s.name
-                      FROM %s.class_subject_trends t2
-                      JOIN %s.subjects s ON s.id = t2.subject_id
-                     WHERE t2.classroom_id = l.classroom_id AND t2.exam_id = l.exam_id
-                     ORDER BY t2.avg_net DESC
-                     LIMIT 1) AS best_subject_name,
-                   (SELECT MAX(t2.avg_net)
-                      FROM %s.class_subject_trends t2
-                     WHERE t2.classroom_id = l.classroom_id AND t2.exam_id = l.exam_id) AS best_subject_net,
-                   (SELECT s.name
-                      FROM %s.class_subject_trends t2
-                      JOIN %s.subjects s ON s.id = t2.subject_id
-                     WHERE t2.classroom_id = l.classroom_id AND t2.exam_id = l.exam_id
-                     ORDER BY t2.avg_net ASC
-                     LIMIT 1) AS worst_subject_name,
-                   (SELECT MIN(t2.avg_net)
-                      FROM %s.class_subject_trends t2
-                     WHERE t2.classroom_id = l.classroom_id AND t2.exam_id = l.exam_id) AS worst_subject_net,
+                   (SELECT sc.subject_name FROM scored sc
+                     WHERE sc.classroom_id = l.classroom_id AND sc.exam_id = l.exam_id
+                     ORDER BY sc.rank_metric DESC LIMIT 1) AS best_subject_name,
+                   (SELECT sc.avg_net FROM scored sc
+                     WHERE sc.classroom_id = l.classroom_id AND sc.exam_id = l.exam_id
+                     ORDER BY sc.rank_metric DESC LIMIT 1) AS best_subject_net,
+                   (SELECT sc.subject_name FROM scored sc
+                     WHERE sc.classroom_id = l.classroom_id AND sc.exam_id = l.exam_id
+                     ORDER BY sc.rank_metric ASC LIMIT 1) AS worst_subject_name,
+                   (SELECT sc.avg_net FROM scored sc
+                     WHERE sc.classroom_id = l.classroom_id AND sc.exam_id = l.exam_id
+                     ORDER BY sc.rank_metric ASC LIMIT 1) AS worst_subject_net,
                    COUNT(*) FILTER (WHERE t.trend_direction = 'UP') AS up_count,
                    COUNT(*) FILTER (WHERE t.trend_direction = 'DOWN') AS down_count,
                    COUNT(*) FILTER (WHERE t.trend_direction = 'STABLE') AS stable_count
             FROM latest l
-            JOIN %s.classrooms c ON c.id = l.classroom_id
-            JOIN %s.exams e ON e.id = l.exam_id
-            JOIN %s.class_subject_trends t ON t.classroom_id = l.classroom_id AND t.exam_id = l.exam_id
+            JOIN %1$s.classrooms c ON c.id = l.classroom_id
+            JOIN %1$s.exams e ON e.id = l.exam_id
+            JOIN %1$s.class_subject_trends t ON t.classroom_id = l.classroom_id AND t.exam_id = l.exam_id
             GROUP BY l.classroom_id, c.name, l.exam_id, e.title, e.exam_date
             ORDER BY c.name
             """;

@@ -2,11 +2,13 @@ package com.learniq.exam.service;
 
 import com.learniq.exam.domain.AiReport;
 import com.learniq.exam.domain.Exam;
+import com.learniq.exam.domain.ExamTypeSubjectRule;
 import com.learniq.exam.domain.StudentExamResult;
 import com.learniq.exam.domain.StudentSubjectResult;
 import com.learniq.exam.dto.AiReportResponseDto;
 import com.learniq.exam.exception.EntityNotFoundException;
 import com.learniq.exam.repository.AiReportRepository;
+import com.learniq.exam.repository.ExamTypeSubjectRuleRepository;
 import com.learniq.exam.repository.StudentExamResultRepository;
 import com.learniq.exam.repository.StudentSubjectResultRepository;
 import lombok.RequiredArgsConstructor;
@@ -15,10 +17,13 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -32,6 +37,7 @@ public class AiReportService {
     private final AiReportRepository aiReportRepository;
     private final StudentExamResultRepository examResultRepository;
     private final StudentSubjectResultRepository subjectResultRepository;
+    private final ExamTypeSubjectRuleRepository ruleRepository;
     private final DataFingerprintService fingerprintService;
     private final KafkaTemplate<String, Object> kafkaTemplate;
 
@@ -133,21 +139,49 @@ public class AiReportService {
     }
 
     private String buildDataPayload(StudentExamResult examResult, List<StudentSubjectResult> subjectResults) {
-        // Deterministic serialization of exam performance
+        // Deterministic serialization of exam performance (soru sayısı + başarı yüzdesi dahil)
         StringBuilder sb = new StringBuilder();
-        sb.append(String.format("Total:%.2f|Percentile:%.2f", examResult.getTotalScore(), examResult.getPercentile()));
-        
+        sb.append(String.format(Locale.ROOT, "Total:%.2f|Percentile:%.2f",
+                examResult.getTotalScore(), examResult.getPercentile()));
+
+        Map<UUID, Integer> questionCounts = new HashMap<>();
+        if (ruleRepository != null && examResult.getExam() != null && examResult.getExam().getExamType() != null) {
+            List<ExamTypeSubjectRule> rules = ruleRepository.findByExamType(examResult.getExam().getExamType());
+            if (rules != null) {
+                for (ExamTypeSubjectRule rule : rules) {
+                    if (rule.getSubjectId() != null && rule.getQuestionCount() != null && rule.getQuestionCount() > 0) {
+                        questionCounts.put(rule.getSubjectId(), rule.getQuestionCount());
+                    }
+                }
+            }
+        }
+
         // Sort subjects by name to ensure consistent order
         List<StudentSubjectResult> sortedSubjects = subjectResults.stream()
                 .sorted(Comparator.comparing(s -> s.getSubject().getName()))
                 .collect(Collectors.toList());
 
         for (StudentSubjectResult sr : sortedSubjects) {
-            sb.append(String.format("|%s:C%dW%dN%.2f", 
-                sr.getSubject().getName(), 
-                sr.getCorrectCount(), 
-                sr.getWrongCount(), 
-                sr.getNetScore()));
+            UUID subjectId = sr.getSubject() != null ? sr.getSubject().getId() : null;
+            Integer qCount = subjectId != null ? questionCounts.get(subjectId) : null;
+            if (qCount != null && qCount > 0 && sr.getNetScore() != null) {
+                BigDecimal successRate = sr.getNetScore()
+                        .multiply(BigDecimal.valueOf(100))
+                        .divide(BigDecimal.valueOf(qCount), 2, RoundingMode.HALF_UP);
+                sb.append(String.format(Locale.ROOT, "|%s:C%dW%dN%.2f/%d(%%%.2f)",
+                        sr.getSubject().getName(),
+                        sr.getCorrectCount(),
+                        sr.getWrongCount(),
+                        sr.getNetScore(),
+                        qCount,
+                        successRate));
+            } else {
+                sb.append(String.format(Locale.ROOT, "|%s:C%dW%dN%.2f",
+                        sr.getSubject().getName(),
+                        sr.getCorrectCount(),
+                        sr.getWrongCount(),
+                        sr.getNetScore()));
+            }
         }
         return sb.toString();
     }
