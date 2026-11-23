@@ -10,6 +10,9 @@ import org.springframework.stereotype.Service;
 
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 /**
  * Admin RAG chat orkestrasyonu (hibrit):
@@ -34,56 +37,176 @@ public class AdminChatService {
             KURALLAR:
             1. Sayısal soru (net, katılım, trend, öğrenci performansı, sınıf karşılaştırması) \
             görürsen mutlaka ilgili aracı çağır; ASLA sayı uydurma.
-            2. Sadece SEMANTİK BAĞLAM bölümünde verilen bilgiyle olmayan şeyleri uydurma; \
+            2. Sadece SEMANTİK BAĞLAM bölümünde verilen bilgiyle veya araç sonuçlarıyla yanıt ver; \
             veri yoksa "Veri yok" de.
             3. Araç sonuçlarında verilen öğrenci adları dışında kimlik verisi üretme.
-            4. Yanıtını kısa ve net yaz; madde işaretli özet + varsa kaynak atfı kullan.
+            4. Yanıtını anlaşılır, profesyonel ve net tut; madde işaretli özet veya Markdown tablosu kullan.
+            5. ASLA yazılımsal teknik terimler, backend kod/fonksiyon isimleri (ör. getClassSubjectTrend, \
+            getTenantOverview) veya UUID kimlikleri (ör. 34846d3e-...) kullanıcıya gösterme.
+            6. Sınıf/ders sorudan sistem tarafından otomatik çözümlenir; kullanıcıdan asla kimlik (ID/UUID) \
+            isteme, araçları kimlik vermeden çağır.
+            7. Öğretmen gözlemi, neden/yorum gibi niteliksel sorularda SEMANTİK BAĞLAM'ı, sayısal sorularda \
+            araç sonuçlarını kullan.
+            8. Yanıt metninin sonuna teknik 'Kaynak: araç çıktıları...' gibi yazılımsal referanslar ekleme. \
+            Kaynak belirtilmesi gerekirse yalnızca insanların anlayacağı doğal adları (ör. "2026 TYT Deneme 1") kullan.
+            9. Dersler arası başarı karşılaştırması yaparken (en güçlü / en zayıf ders vb.) ASLA yalnızca \
+            ham netleri karşılaştırma; her dersin soru sayısı farklı olduğundan (ör. TYT Matematik 40, TYT Fen 20 soru) \
+            mutlaka **başarı yüzdesini (net / soru sayısı × 100)** esas al. Tabloda ortalama net, soru sayısı ve \
+            başarı yüzdesini (%) birlikte göster.
             """;
+
+    private static final java.util.regex.Pattern NUMERIC_QUESTION = java.util.regex.Pattern.compile(
+            "(?iu)(net|ortalama|trend|katılım|katilim|zayıf|zayif|karşılaştır|karsilastir|öğrenci|ogrenci|başarı|basari|sıralama|siralama|puan)");
+
+    private static final java.util.regex.Pattern TRAILING_SOURCE_LINE = java.util.regex.Pattern.compile(
+            "(?imu)^[\\s*>_\\-]*kaynak(?:lar)?\\s*:.*$");
+
+    private static final java.util.regex.Pattern TOOL_NAME_LEAK = java.util.regex.Pattern.compile(
+            "(?i)\\s*\\(\\s*(?:getClassSubjectTrend|getAtRiskStudents|compareClassrooms|getTenantOverview|araç\\s*çıktı(?:sı|ları))\\s*\\)");
 
     private final ChatClient chatClient;
     private final RagRetrievalService ragRetrievalService;
     private final AdminChatToolService toolService;
+    private final ChatEntityResolver entityResolver;
 
     public AdminChatResponse chat(String tenantSchema, AdminChatRequest request) {
-        List<RagDocumentRepository.RagHit> context = ragRetrievalService.retrieve(
-                tenantSchema, request.message(), request.classroomId(), request.subjectId());
+        // 1) LLM'den önce: mesajdaki sınıf/ders adlarını deterministik olarak kimliğe çöz.
+        ChatEntityResolver.Resolved resolved = entityResolver.resolve(tenantSchema, request.message());
+        UUID classroomId = request.classroomId() != null ? request.classroomId() : resolved.singleClassroomId();
+        UUID subjectId = request.subjectId() != null ? request.subjectId() : resolved.singleSubjectId();
+        UUID examId = request.examId();
+        log.info("Admin chat kapsamı: sınıf={} ders={}",
+                names(resolved.classrooms()), names(resolved.subjects()));
 
-        String userPrompt = buildUserPrompt(request, context);
+        // 2) Semantik bağlam (yalnız yorumlayıcı/niteliksel bilgi için).
+        List<RagDocumentRepository.RagHit> context = ragRetrievalService.retrieve(
+                tenantSchema, request.message(), classroomId, subjectId);
+
+        String userPrompt = buildUserPrompt(request, context) + buildScopeNote(resolved);
         log.info("Admin chat: tenant={} bağlam={} adet doküman", tenantSchema, context.size());
 
-        String answer = chatClient.prompt()
+        // 3) Sayısal gerçekler: araçlar, çözümlenen kapsamı sunucu tarafında uygular.
+        AtomicInteger toolCalls = new AtomicInteger();
+        String answer = callModel(tenantSchema, userPrompt, resolved, classroomId, subjectId, examId, toolCalls);
+
+        // 4) Doğrulama: sayısal soru + bağlam yok + hiç araç çağrılmadı → bir kez zorla yeniden dene.
+        if (toolCalls.get() == 0 && context.isEmpty() && NUMERIC_QUESTION.matcher(request.message()).find()) {
+            log.warn("Sayısal soruda araç çağrılmadı; araç çağırması istenerek yeniden deneniyor.");
+            answer = callModel(tenantSchema,
+                    userPrompt + "\n\nUYARI: Bu soru sayısal veri içeriyor. Yanıtlamadan önce uygun aracı "
+                            + "(parametreleri boş bırakarak) mutlaka çağır; kimlik isteme.",
+                    resolved, classroomId, subjectId, examId, toolCalls);
+            log.info("Yeniden denemede araç çağrısı sayısı: {}", toolCalls.get());
+        }
+
+        return new AdminChatResponse(sanitizeAnswer(answer), AdminChatResponse.ChatSource.from(context));
+    }
+
+    /**
+     * Modelin sistem prompt'una rağmen metin sonuna eklediği 'Kaynak: ...' satırlarını
+     * ve parantez içi teknik araç adı sızıntılarını temizler.
+     */
+    static String sanitizeAnswer(String answer) {
+        if (answer == null || answer.isBlank()) {
+            return answer;
+        }
+        String cleaned = TRAILING_SOURCE_LINE.matcher(answer).replaceAll("");
+        cleaned = TOOL_NAME_LEAK.matcher(cleaned).replaceAll("");
+        cleaned = cleaned.replace("Araç/Öğretmen Aksiyonu:", "Öğretmen Aksiyonu:");
+        return cleaned.strip();
+    }
+
+    private String callModel(String tenantSchema, String userPrompt, ChatEntityResolver.Resolved resolved,
+                             UUID classroomId, UUID subjectId, UUID examId, AtomicInteger toolCalls) {
+        return chatClient.prompt()
                 .system(SYSTEM_PROMPT)
                 .user(userPrompt)
                 .function("getClassSubjectTrend",
                         "Bir sınıfın seçilen denemedeki ders bazlı ortalamalarını döndürür: "
                                 + "ortalama net, katılım, önceki denemeye göre delta ve trend yönü. "
-                                + "examId verilmezse sınıfın son denemesi kullanılır.",
-                        (AdminChatToolService.TrendFilter filter) ->
-                                toolService.classSubjectTrends(tenantSchema, filter.classroomId(),
-                                        filter.examId(), filter.subjectId()))
+                                + "Parametreler opsiyoneldir: sınıf/ders sorudan otomatik belirlenir, "
+                                + "examId verilmezse sınıfın son denemesi kullanılır. Kimlik uydurma.",
+                        new Function<AdminChatToolService.TrendFilter, List<AdminChatToolService.ClassroomSubjectTrend>>() {
+                            @Override
+                            public List<AdminChatToolService.ClassroomSubjectTrend> apply(AdminChatToolService.TrendFilter filter) {
+                                toolCalls.incrementAndGet();
+                                UUID c = pick(classroomId, filter == null ? null : filter.classroomId());
+                                UUID e = pick(examId, filter == null ? null : filter.examId());
+                                UUID s = pick(subjectId, filter == null ? null : filter.subjectId());
+                                log.info("Tool çağrısı: getClassSubjectTrend sınıf={} ders={} deneme={}", c, s, e);
+                                return toolService.classSubjectTrends(tenantSchema, c, e, s);
+                            }
+                        })
                 .function("getAtRiskStudents",
                         "Bir sınıfta deneme sonucu ortalama net'i belirtilen eşiğin altında kalan "
-                                + "öğrencileri döndürür (zayıf öğrenci listesi). examId verilmezse "
-                                + "son deneme, eşik verilmezse varsayılan eşik kullanılır.",
-                        (AdminChatToolService.AtRiskFilter filter) ->
-                                toolService.atRiskStudents(tenantSchema, filter.classroomId(),
-                                        filter.examId(), filter.netThreshold()))
+                                + "öğrencileri döndürür (zayıf öğrenci listesi). Sınıf sorudan otomatik belirlenir; "
+                                + "examId verilmezse son deneme, eşik verilmezse varsayılan eşik kullanılır.",
+                        new Function<AdminChatToolService.AtRiskFilter, List<AdminChatToolService.AtRiskStudent>>() {
+                            @Override
+                            public List<AdminChatToolService.AtRiskStudent> apply(AdminChatToolService.AtRiskFilter filter) {
+                                toolCalls.incrementAndGet();
+                                UUID c = pick(classroomId, filter == null ? null : filter.classroomId());
+                                UUID e = pick(examId, filter == null ? null : filter.examId());
+                                Double threshold = filter == null ? null : filter.netThreshold();
+                                log.info("Tool çağrısı: getAtRiskStudents sınıf={} deneme={} eşik={}", c, e, threshold);
+                                return toolService.atRiskStudents(tenantSchema, c, e, threshold);
+                            }
+                        })
                 .function("compareClassrooms",
                         "Birden fazla sınıfı aynı deneme üzerinden karşılaştırır: sınıf ortalama "
-                                + "net'i ile en güçlü ve en zayıf derslerini döndürür.",
-                        (AdminChatToolService.ComparisonFilter filter) ->
-                                toolService.compareClassrooms(tenantSchema, filter.classroomIds(),
-                                        filter.examId()))
+                                + "net'i ile en güçlü ve en zayıf derslerini döndürür. Sorudaki sınıflar "
+                                + "otomatik belirlenir.",
+                        new Function<AdminChatToolService.ComparisonFilter, List<AdminChatToolService.ClassroomComparison>>() {
+                            @Override
+                            public List<AdminChatToolService.ClassroomComparison> apply(AdminChatToolService.ComparisonFilter filter) {
+                                toolCalls.incrementAndGet();
+                                List<UUID> ids = !resolved.classrooms().isEmpty()
+                                        ? resolved.classrooms().stream().map(ChatEntityResolver.Named::id).toList()
+                                        : (filter == null ? null : filter.classroomIds());
+                                UUID e = pick(examId, filter == null ? null : filter.examId());
+                                log.info("Tool çağrısı: compareClassrooms sınıflar={} deneme={}", ids, e);
+                                return toolService.compareClassrooms(tenantSchema, ids, e);
+                            }
+                        })
                 .function("getTenantOverview",
                         "Tenant (kurum) geneli özet dashboard döndürür: her sınıfın son denemesindeki "
                                 + "ortalama net, katılım oranı, en güçlü ve en zayıf dersleri ile "
                                 + "UP/DOWN/STABLE trend sayıları. Genel durum sorularında kullan.",
-                        (AdminChatToolService.TenantOverviewFilter filter) ->
-                                toolService.getTenantOverview(tenantSchema))
+                        new Function<AdminChatToolService.TenantOverviewFilter, List<AdminChatToolService.TenantClassroomOverview>>() {
+                            @Override
+                            public List<AdminChatToolService.TenantClassroomOverview> apply(AdminChatToolService.TenantOverviewFilter filter) {
+                                toolCalls.incrementAndGet();
+                                log.info("Tool çağrısı: getTenantOverview");
+                                return toolService.getTenantOverview(tenantSchema);
+                            }
+                        })
                 .call()
                 .content();
+    }
 
-        return new AdminChatResponse(answer, AdminChatResponse.ChatSource.from(context));
+    /** Sunucu tarafında çözümlenen/istekten gelen değer, modelin ürettiğinden önceliklidir. */
+    private static UUID pick(UUID serverResolved, UUID modelSupplied) {
+        return serverResolved != null ? serverResolved : modelSupplied;
+    }
+
+    private static String names(List<ChatEntityResolver.Named> list) {
+        return list.stream().map(ChatEntityResolver.Named::name).toList().toString();
+    }
+
+    /** Çözümlenen kapsam notu: yalnız doğal adlar (UUID içermez). */
+    static String buildScopeNote(ChatEntityResolver.Resolved resolved) {
+        if (resolved.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder("\nÇÖZÜMLENEN KAPSAM (sistem tarafından belirlendi):");
+        if (!resolved.classrooms().isEmpty()) {
+            sb.append(" sınıf=").append(names(resolved.classrooms()));
+        }
+        if (!resolved.subjects().isEmpty()) {
+            sb.append(" ders=").append(names(resolved.subjects()));
+        }
+        sb.append("\nBu kapsam araçlara otomatik uygulanır; araçları kimlik vermeden çağır, kimlik isteme.\n");
+        return sb.toString();
     }
 
     /** Çekirdek prompt üretimi; test edilebilirliği için package-private static. */

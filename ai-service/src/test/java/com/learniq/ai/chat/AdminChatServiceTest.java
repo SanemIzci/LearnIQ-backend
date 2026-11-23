@@ -32,6 +32,9 @@ class AdminChatServiceTest {
     @Mock
     private AdminChatToolService toolService;
 
+    @Mock
+    private ChatEntityResolver entityResolver;
+
     private RagDocumentRepository.RagHit hit(double similarity) {
         return new RagDocumentRepository.RagHit("TEACHER_OBSERVATION", UUID.fromString(
                 "00000000-0000-0000-0000-000000000001"),
@@ -74,7 +77,8 @@ class AdminChatServiceTest {
     @DisplayName("chat - system+user+3 araç zinciri kurulur, yanıt ve kaynaklar döndürülür")
     void chat_callsLlmWithToolsAndMapsSources() {
         ChatClient chatClient = mock(ChatClient.class, org.mockito.Mockito.RETURNS_DEEP_STUBS);
-        AdminChatService adminChatService = new AdminChatService(chatClient, ragRetrievalService, toolService);
+        AdminChatService adminChatService = new AdminChatService(chatClient, ragRetrievalService, toolService, entityResolver);
+        when(entityResolver.resolve(any(), any())).thenReturn(ChatEntityResolver.Resolved.empty());
 
         when(chatClient.prompt()
                 .system(AdminChatService.SYSTEM_PROMPT)
@@ -103,7 +107,8 @@ class AdminChatServiceTest {
     @DisplayName("chat - semantik bağlam boşsa da chat tool'larla çalışmaya devam eder")
     void chat_emptyContext_stillCallsLlm() {
         ChatClient chatClient = mock(ChatClient.class, org.mockito.Mockito.RETURNS_DEEP_STUBS);
-        AdminChatService adminChatService = new AdminChatService(chatClient, ragRetrievalService, toolService);
+        AdminChatService adminChatService = new AdminChatService(chatClient, ragRetrievalService, toolService, entityResolver);
+        when(entityResolver.resolve(any(), any())).thenReturn(ChatEntityResolver.Resolved.empty());
 
         when(chatClient.prompt()
                 .system(AdminChatService.SYSTEM_PROMPT)
@@ -123,5 +128,44 @@ class AdminChatServiceTest {
 
         assertThat(response.answer()).isEqualTo("Sayısal fact özeti.");
         assertThat(response.sources()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("tool deserialization - anon class ile TrendFilter JSON'ı hatasız deserialize edilir")
+    void testFunctionCallbackWrapperWithAnonClass() {
+        java.util.function.Function<AdminChatToolService.TrendFilter, String> anon = new java.util.function.Function<AdminChatToolService.TrendFilter, String>() {
+            @Override
+            public String apply(AdminChatToolService.TrendFilter f) {
+                return f != null && f.classroomId() != null ? f.classroomId().toString() : "empty";
+            }
+        };
+
+        org.springframework.ai.model.function.FunctionCallbackWrapper<AdminChatToolService.TrendFilter, String> wrapper =
+                org.springframework.ai.model.function.FunctionCallbackWrapper.builder(anon)
+                        .withName("getClassSubjectTrend")
+                        .withDescription("test")
+                        .build();
+
+        String result = wrapper.call("{\"classroomId\":\"11111111-1111-1111-1111-111111111111\",\"extraField\":\"hello\"}");
+        System.out.println("Wrapper call result: " + result);
+        assertThat(result).contains("11111111-1111-1111-1111-111111111111");
+    }
+
+    @Test
+    @DisplayName("sanitizeAnswer - Kaynak satırlarını ve teknik araç adı sızıntılarını temizler")
+    void sanitizeAnswer_removesTrailingSourceAndToolLeaks() {
+        String raw = """
+                Öğrenci listesi (getAtRiskStudents):
+                - Kerem Şahin: 12.00
+
+                Kaynak: araç çıktıları (getAtRiskStudents)
+                """;
+
+        String cleaned = AdminChatService.sanitizeAnswer(raw);
+
+        assertThat(cleaned)
+                .isEqualTo("Öğrenci listesi:\n- Kerem Şahin: 12.00")
+                .doesNotContain("Kaynak:")
+                .doesNotContain("getAtRiskStudents");
     }
 }
