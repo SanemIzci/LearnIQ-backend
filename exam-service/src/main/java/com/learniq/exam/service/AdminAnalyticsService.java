@@ -150,7 +150,7 @@ public class AdminAnalyticsService {
                    l.exam_id AS latest_exam_id,
                    e.title AS latest_exam_title,
                    e.exam_date AS latest_exam_date,
-                   ROUND(AVG(t.avg_net), 2) AS avg_net,
+                   ROUND(SUM(t.avg_net), 2) AS avg_net,
                    ROUND(AVG(t.participation_rate), 2) AS participation_rate,
                    (SELECT sc.subject_name FROM scored sc
                      WHERE sc.classroom_id = l.classroom_id AND sc.exam_id = l.exam_id

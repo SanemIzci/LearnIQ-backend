@@ -124,8 +124,16 @@ public class AdminChatToolService {
             UUID classroomId,
             String classroomName,
             BigDecimal avgNet,
+            Integer totalQuestionCount,
+            BigDecimal overallSuccessRate,
             String bestSubject,
-            String worstSubject) {}
+            String worstSubject) {
+        /** Geriye dönük uyumlu kurucu. */
+        public ClassroomComparison(UUID classroomId, String classroomName, BigDecimal avgNet,
+                                   String bestSubject, String worstSubject) {
+            this(classroomId, classroomName, avgNet, null, null, bestSubject, worstSubject);
+        }
+    }
 
     public record TenantClassroomOverview(
             UUID classroomId,
@@ -133,6 +141,8 @@ public class AdminChatToolService {
             UUID examId,
             String examTitle,
             BigDecimal avgNet,
+            Integer totalQuestionCount,
+            BigDecimal overallSuccessRate,
             BigDecimal participationRate,
             String bestSubject,
             BigDecimal bestSubjectNet,
@@ -149,7 +159,7 @@ public class AdminChatToolService {
                                        String bestSubject, BigDecimal bestSubjectNet,
                                        String worstSubject, BigDecimal worstSubjectNet,
                                        long upTrendCount, long downTrendCount, long stableTrendCount) {
-            this(classroomId, classroomName, examId, examTitle, avgNet, participationRate,
+            this(classroomId, classroomName, examId, examTitle, avgNet, null, null, participationRate,
                     bestSubject, bestSubjectNet, null, worstSubject, worstSubjectNet, null,
                     upTrendCount, downTrendCount, stableTrendCount);
         }
@@ -264,7 +274,12 @@ public class AdminChatToolService {
         inClause = inClause.substring(0, inClause.length() - 1);
 
         String sql = """
-                SELECT cst.classroom_id, c.name AS classroom_name, AVG(cst.avg_net) AS avg_net,
+                SELECT cst.classroom_id, c.name AS classroom_name,
+                       ROUND(SUM(cst.avg_net), 2) AS avg_net,
+                       SUM(r.question_count) AS total_question_count,
+                       CASE WHEN SUM(r.question_count) IS NOT NULL AND SUM(r.question_count) > 0
+                            THEN ROUND((SUM(cst.avg_net) / SUM(r.question_count)) * 100.0, 2)
+                            ELSE NULL END AS overall_success_rate,
                        (SELECT s2.name FROM %1$s.class_subject_trends t2
                           JOIN %1$s.subjects s2 ON s2.id = t2.subject_id
                           JOIN %1$s.exams e2 ON e2.id = t2.exam_id
@@ -287,9 +302,12 @@ public class AdminChatToolService {
                          LIMIT 1) AS worst_subject
                 FROM %1$s.class_subject_trends cst
                 JOIN %1$s.classrooms c ON c.id = cst.classroom_id
+                JOIN %1$s.exams e ON e.id = cst.exam_id
+                LEFT JOIN %1$s.exam_type_subject_rules r
+                       ON r.exam_type = e.exam_type AND r.subject_id = cst.subject_id
                 WHERE cst.exam_id = ? AND cst.classroom_id IN (%2$s)
-                GROUP BY cst.classroom_id, c.name
-                ORDER BY AVG(cst.avg_net) DESC
+                GROUP BY cst.classroom_id, cst.exam_id, c.name
+                ORDER BY SUM(cst.avg_net) DESC
                 """.formatted(tenantSchema, inClause);
 
         List<Object> params = new ArrayList<>(List.of(effectiveExamId));
@@ -298,6 +316,8 @@ public class AdminChatToolService {
                 toUuid(rs.getObject("classroom_id")),
                 rs.getString("classroom_name"),
                 rs.getBigDecimal("avg_net"),
+                rs.getObject("total_question_count") != null ? rs.getInt("total_question_count") : null,
+                rs.getBigDecimal("overall_success_rate"),
                 rs.getString("best_subject"),
                 rs.getString("worst_subject")), params.toArray());
     }
@@ -331,7 +351,11 @@ public class AdminChatToolService {
                            ON r.exam_type = e.exam_type AND r.subject_id = t.subject_id
                 )
                 SELECT l.classroom_id, c.name AS classroom_name, l.exam_id, e.title AS exam_title,
-                       ROUND(AVG(t.avg_net), 2) AS avg_net,
+                       ROUND(SUM(t.avg_net), 2) AS avg_net,
+                       SUM(r.question_count) AS total_question_count,
+                       CASE WHEN SUM(r.question_count) IS NOT NULL AND SUM(r.question_count) > 0
+                            THEN ROUND((SUM(t.avg_net) / SUM(r.question_count)) * 100.0, 2)
+                            ELSE NULL END AS overall_success_rate,
                        ROUND(AVG(t.participation_rate), 2) AS participation_rate,
                        (SELECT sc.subject_name FROM scored sc
                          WHERE sc.classroom_id = l.classroom_id AND sc.exam_id = l.exam_id
@@ -358,6 +382,8 @@ public class AdminChatToolService {
                 JOIN %1$s.classrooms c ON c.id = l.classroom_id
                 JOIN %1$s.exams e ON e.id = l.exam_id
                 JOIN %1$s.class_subject_trends t ON t.classroom_id = l.classroom_id AND t.exam_id = l.exam_id
+                LEFT JOIN %1$s.exam_type_subject_rules r
+                       ON r.exam_type = e.exam_type AND r.subject_id = t.subject_id
                 GROUP BY l.classroom_id, c.name, l.exam_id, e.title, e.exam_date
                 ORDER BY c.name
                 """.formatted(tenantSchema);
@@ -368,6 +394,8 @@ public class AdminChatToolService {
                 toUuid(rs.getObject("exam_id")),
                 rs.getString("exam_title"),
                 rs.getBigDecimal("avg_net"),
+                rs.getObject("total_question_count") != null ? rs.getInt("total_question_count") : null,
+                rs.getBigDecimal("overall_success_rate"),
                 rs.getBigDecimal("participation_rate"),
                 rs.getString("best_subject"),
                 rs.getBigDecimal("best_subject_net"),

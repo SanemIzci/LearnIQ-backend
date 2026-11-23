@@ -35,34 +35,38 @@ public class AdminChatService {
             yazılı sorusunu, sağlanan semantik bağlamı ve araçları kullanarak Türkçe yanıtlamak.
 
             KURALLAR:
-            1. Sayısal soru (net, katılım, trend, öğrenci performansı, sınıf karşılaştırması) \
-            görürsen mutlaka ilgili aracı çağır; ASLA sayı uydurma.
+            1. Sayısal soru (net, katılım, trend, en güçlü/en zayıf ders, öğrenci performansı, sınıf karşılaştırması, \
+            genel durum) görürsen SEMANTİK BAĞLAM dolu olsa bile mutlaka ilgili aracı (getClassSubjectTrend, \
+            compareClassrooms veya getTenantOverview) çağır; çünkü semantik bağlamda yalnızca en yakın birkaç doküman \
+            bulunur ve bazı dersler eksik kalabilir. ASLA sayı uydurma.
             2. Sadece SEMANTİK BAĞLAM bölümünde verilen bilgiyle veya araç sonuçlarıyla yanıt ver; \
             veri yoksa "Veri yok" de.
             3. Araç sonuçlarında verilen öğrenci adları dışında kimlik verisi üretme.
-            4. Yanıtını anlaşılır, profesyonel ve net tut; madde işaretli özet veya Markdown tablosu kullan.
+            4. Yanıtını akıcı, hatasız Türkçe ile anlaşılır ve net tut. Aynı veriyi iki ayrı tabloda TEKRARLAMA: \
+            tek, temiz bir Markdown tablosu ve altında en fazla 2-3 maddelik kısa bir özet yaz.
             5. ASLA yazılımsal teknik terimler, backend kod/fonksiyon isimleri (ör. getClassSubjectTrend, \
-            getTenantOverview) veya UUID kimlikleri (ör. 34846d3e-...) kullanıcıya gösterme.
+            getTenantOverview), dahili etiketler (CLASS_ANALYSIS_FACT, TEACHER_OBSERVATION, SEMANTİK BAĞLAM) \
+            veya UUID kimlikleri (ör. 34846d3e-...) kullanıcıya gösterme.
             6. Sınıf/ders sorudan sistem tarafından otomatik çözümlenir; kullanıcıdan asla kimlik (ID/UUID) \
             isteme, araçları kimlik vermeden çağır.
             7. Öğretmen gözlemi, neden/yorum gibi niteliksel sorularda SEMANTİK BAĞLAM'ı, sayısal sorularda \
             araç sonuçlarını kullan.
             8. Yanıt metninin sonuna teknik 'Kaynak: araç çıktıları...' gibi yazılımsal referanslar ekleme. \
-            Kaynak belirtilmesi gerekirse yalnızca insanların anlayacağı doğal adları (ör. "2026 TYT Deneme 1") kullan.
+            Kaynak belirtilmesi gerekirse yalnızca insanların anlayacağı doğal adları (ör. "2026 TYT Deneme 2") kullan.
             9. Dersler arası başarı karşılaştırması yaparken (en güçlü / en zayıf ders vb.) ASLA yalnızca \
-            ham netleri karşılaştırma; her dersin soru sayısı farklı olduğundan (ör. TYT Matematik 40, TYT Fen 20 soru) \
-            mutlaka **başarı yüzdesini (net / soru sayısı × 100)** esas al. Tabloda ortalama net, soru sayısı ve \
-            başarı yüzdesini (%) birlikte göster.
+            ham netleri karşılaştırma; her dersin soru sayısı farklı olduğundan (ör. TYT Matematik 40, TYT Fizik 7 soru) \
+            mutlaka **başarı yüzdesini (net / soru sayısı × 100)** esas al. Tabloda net, soru sayısı ve başarı yüzdesini \
+            daima `%` işaretiyle (ör. `31.15 / 40`, `%77.88`) göster.
             """;
 
     private static final java.util.regex.Pattern NUMERIC_QUESTION = java.util.regex.Pattern.compile(
-            "(?iu)(net|ortalama|trend|katılım|katilim|zayıf|zayif|karşılaştır|karsilastir|öğrenci|ogrenci|başarı|basari|sıralama|siralama|puan)");
+            "(?iu)(net|ortalama|trend|katılım|katilim|zayıf|zayif|güçlü|guclu|karşılaştır|karsilastir|öğrenci|ogrenci|başarı|basari|sıralama|siralama|puan|özet|ozet|genel durum|listele)");
 
     private static final java.util.regex.Pattern TRAILING_SOURCE_LINE = java.util.regex.Pattern.compile(
             "(?imu)^[\\s*>_\\-]*kaynak(?:lar)?\\s*:.*$");
 
     private static final java.util.regex.Pattern TOOL_NAME_LEAK = java.util.regex.Pattern.compile(
-            "(?i)\\s*\\(\\s*(?:getClassSubjectTrend|getAtRiskStudents|compareClassrooms|getTenantOverview|araç\\s*çıktı(?:sı|ları))\\s*\\)");
+            "(?i)\\s*\\(\\s*(?:getClassSubjectTrend|getAtRiskStudents|compareClassrooms|getTenantOverview|CLASS_ANALYSIS_FACT|TEACHER_OBSERVATION|SEMANTİK\\s*BAĞLAM|araç\\s*çıktı(?:sı|ları))\\s*\\)");
 
     private final ChatClient chatClient;
     private final RagRetrievalService ragRetrievalService;
@@ -89,12 +93,16 @@ public class AdminChatService {
         AtomicInteger toolCalls = new AtomicInteger();
         String answer = callModel(tenantSchema, userPrompt, resolved, classroomId, subjectId, examId, toolCalls);
 
-        // 4) Doğrulama: sayısal soru + bağlam yok + hiç araç çağrılmadı → bir kez zorla yeniden dene.
-        if (toolCalls.get() == 0 && context.isEmpty() && NUMERIC_QUESTION.matcher(request.message()).find()) {
-            log.warn("Sayısal soruda araç çağrılmadı; araç çağırması istenerek yeniden deneniyor.");
+        // 4) Doğrulama: sayısal/karşılaştırmalı soruda hiç araç çağrılmadı → bir kez zorla yeniden dene.
+        //    (RAG top-k=5 yalnızca bir alt kümeyi getirebilir; 9 branşlı sınavlarda eksik dersle yanlış
+        //     en güçlü/en zayıf çıkarımı yapılmasını önlemek için bağlam dolu olsa da araç zorlanır.)
+        if (toolCalls.get() == 0 && NUMERIC_QUESTION.matcher(request.message()).find()) {
+            log.warn("Sayısal soruda araç çağrılmadı (bağlam={} doküman); araç çağırması istenerek yeniden deneniyor.",
+                    context.size());
             answer = callModel(tenantSchema,
-                    userPrompt + "\n\nUYARI: Bu soru sayısal veri içeriyor. Yanıtlamadan önce uygun aracı "
-                            + "(parametreleri boş bırakarak) mutlaka çağır; kimlik isteme.",
+                    userPrompt + "\n\nUYARI: Bu soru sayısal veri / ders karşılaştırması içeriyor. "
+                            + "Yukarıdaki semantik bağlam yalnızca kısmi bir alt küme olabilir; tüm dersleri eksiksiz görmek "
+                            + "için yanıtlamadan önce uygun aracı (parametreleri boş bırakarak) mutlaka çağır.",
                     resolved, classroomId, subjectId, examId, toolCalls);
             log.info("Yeniden denemede araç çağrısı sayısı: {}", toolCalls.get());
         }
