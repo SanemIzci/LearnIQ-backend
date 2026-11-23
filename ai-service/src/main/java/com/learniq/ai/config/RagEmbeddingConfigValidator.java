@@ -23,8 +23,8 @@ import java.util.Arrays;
 @Component
 public class RagEmbeddingConfigValidator {
 
-    /** V5/V7 migration'larındaki {@code embedding vector(1536)} ile sabittir. */
-    static final int DOCUMENT_DIMENSIONS = 1536;
+    /** Desteklenen embedding vektör boyutları (Gemini: 768, OpenAI: 1536). */
+    public static final java.util.List<Integer> SUPPORTED_DIMENSIONS = java.util.List.of(768, 1536);
 
     private final String model;
     private final int dimensions;
@@ -34,9 +34,9 @@ public class RagEmbeddingConfigValidator {
     private final Environment environment;
 
     public RagEmbeddingConfigValidator(
-            @Value("${rag.embedding.model:text-embedding-3-small}") String model,
-            @Value("${rag.embedding.dimensions:1536}") int dimensions,
-            @Value("${rag.embedding.model-sig:text-embedding-3-small@1536}") String modelSig,
+            @Value("${rag.embedding.model:gemini-embedding-001}") String model,
+            @Value("${rag.embedding.dimensions:768}") int dimensions,
+            @Value("${rag.embedding.model-sig:gemini-embedding-001@768}") String modelSig,
             @Value("${rag.chat.allowed-model-sigs:}") String allowedModelSigs,
             @Value("${rag.embedding.api-key:}") String apiKey,
             Environment environment) {
@@ -50,11 +50,10 @@ public class RagEmbeddingConfigValidator {
 
     @PostConstruct
     public void validate() {
-        if (dimensions != DOCUMENT_DIMENSIONS) {
+        if (!SUPPORTED_DIMENSIONS.contains(dimensions)) {
             throw new IllegalStateException(
-                    "rag.embedding.dimensions=%d geçersiz: rag_documents.embedding kolonu vector(%d). "
-                            .formatted(dimensions, DOCUMENT_DIMENSIONS)
-                            + "Boyut değişikliği migration + yeniden embedding gerektirir.");
+                    "rag.embedding.dimensions=%d geçersiz. Desteklenen boyutlar: %s (Gemini: 768, OpenAI: 1536)."
+                            .formatted(dimensions, SUPPORTED_DIMENSIONS));
         }
         if (modelSig == null || !modelSig.endsWith("@" + dimensions)) {
             throw new IllegalStateException(

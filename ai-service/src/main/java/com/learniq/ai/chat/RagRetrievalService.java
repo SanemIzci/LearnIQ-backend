@@ -40,6 +40,9 @@ public class RagRetrievalService {
     @Value("${rag.chat.similarity-threshold:0.30}")
     private double similarityThreshold;
 
+    @Value("${rag.embedding.dimensions:768}")
+    private int embeddingDims;
+
     /**
      * İzinli embedding model imzaları (virgülle ayrık). Boşsa model filtresi
      * uygulanmaz — model geçiş penceresinde eski dokümanlar görünür kalır.
@@ -56,6 +59,7 @@ public class RagRetrievalService {
                                                        UUID classroomId,
                                                        UUID subjectId) {
         tenantSchemaService.switchTo(tenantSchema);
+        ragDocumentRepository.ensureEmbeddingColumn(tenantSchema, embeddingDims);
 
         if (!ragDocumentRepository.embeddingColumnExists(tenantSchema)) {
             log.warn("pgvector bu kiracı şemasında aktif değil; semantik retrieval boş döndürülüyor. schema={}",

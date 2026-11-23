@@ -28,11 +28,11 @@ spring:
       maximum-pool-size: 5
   ai:
     openai:
-      base-url: https://openrouter.ai/api
-      api-key: ${OPENROUTER_API_KEY}
+      base-url: ${AI_CHAT_BASE_URL:https://openrouter.ai/api}
+      api-key: ${OPENROUTER_API_KEY:${GEMINI_API_KEY:${AI_API_KEY:}}}
       chat:
         options:
-          model: google/gemma-4-26b-a4b-it:free
+          model: ${AI_CHAT_MODEL:openrouter/free}
       # RAG ingestion (Faz 4): embedding provider.
       # OpenRouter /v1/embeddings desteklemeyebilir; gerekirse base-url/api-key
       # bağımsız bir embedding sağlayıcısına (ör. OpenAI) env üzerinden yönlendirilir.
@@ -41,14 +41,14 @@ spring:
           model: text-embedding-3-small
 
 # ── RAG: embedding provider (chat'ten bağımsız) ─────────────────────────────
-# Chat OpenRouter üzerinden çalışır; embedding ayrı sağlayıcıya yönlenir.
+# Chat OpenRouter üzerinden çalışır; embedding ayrı sağlayıcıya (Google Gemini / OpenAI) yönlenir.
 rag:
   embedding:
-    base-url: ${RAG_EMBEDDING_BASE_URL:https://api.openai.com}
-    api-key: ${RAG_EMBEDDING_API_KEY:${OPENAI_API_KEY:}}
-    model: ${RAG_EMBEDDING_MODEL:text-embedding-3-small}
-    dimensions: ${RAG_EMBEDDING_DIMENSIONS:1536}
-    model-sig: ${RAG_EMBEDDING_MODEL_SIG:text-embedding-3-small@1536}
+    base-url: ${RAG_EMBEDDING_BASE_URL:https://generativelanguage.googleapis.com/v1beta/openai}
+    api-key: ${RAG_EMBEDDING_API_KEY:${GEMINI_API_KEY:${OPENAI_API_KEY:}}}
+    model: ${RAG_EMBEDDING_MODEL:gemini-embedding-001}
+    dimensions: ${RAG_EMBEDDING_DIMENSIONS:768}
+    model-sig: ${RAG_EMBEDDING_MODEL_SIG:gemini-embedding-001@768}
   backfill:
     batch-size: ${RAG_BACKFILL_BATCH_SIZE:50}
   chat:
@@ -71,3 +71,16 @@ aws:
     access-key: test
     secret-key: test
     bucket-name: learniq-reports
+
+---
+spring:
+  config:
+    activate:
+      on-profile: gemini
+  ai:
+    openai:
+      base-url: https://generativelanguage.googleapis.com/v1beta/openai
+      api-key: ${GEMINI_API_KEY:}
+      chat:
+        options:
+          model: gemini-1.5-flash

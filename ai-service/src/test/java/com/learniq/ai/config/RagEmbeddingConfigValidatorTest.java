@@ -63,11 +63,19 @@ class RagEmbeddingConfigValidatorTest {
     }
 
     @Test
-    @DisplayName("kolon boyutu 1536 değilse her profilde fail-fast")
-    void nonDefaultDimensions_fails() {
-        assertThatThrownBy(() -> validator(768, "text-embedding-3-small@768", "", "key", "dev").validate())
+    @DisplayName("desteklenmeyen boyut (ör. 512) her profilde fail-fast")
+    void unsupportedDimensions_fails() {
+        assertThatThrownBy(() -> validator(512, "text-embedding-3-small@512", "", "key", "dev").validate())
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("vector(1536)");
+                .hasMessageContaining("Desteklenen boyutlar");
+    }
+
+    @Test
+    @DisplayName("Gemini 768 boyutu desteklenir")
+    void geminiDimensions_768_passes() {
+        assertThatCode(() -> new RagEmbeddingConfigValidator(
+                "text-embedding-004", 768, "text-embedding-004@768", "", "key", env("dev")).validate())
+                .doesNotThrowAnyException();
     }
 
     @Test

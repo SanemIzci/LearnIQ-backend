@@ -19,12 +19,17 @@ public class TenantSchemaService {
     private final JdbcTemplate jdbcTemplate;
 
     /**
-     * Geçerli tenant şeması için: SET search_path TO <schema>
+     * Geçerli tenant şeması için: SET search_path TO <schema>, public
      * Geçersiz şema adında IllegalArgumentException fırlatır (Kalıcı hata → DLT).
+     *
+     * 'public' bilinçli olarak yolda tutulur: pgvector uzantısı (vector tipi ve
+     * &lt;=&gt; operatörü) genellikle public şemasında kuruludur; yalnız tenant şeması
+     * yazılırsa "type vector does not exist" hatası alınır. Tablo adları zaten
+     * tenant şemasıyla nitelikli yazıldığı için tenant izolasyonu bozulmaz.
      */
     public void switchTo(String tenantSchema) {
         String validated = TenantSchemaValidator.requireValid(tenantSchema);
-        jdbcTemplate.execute("SET search_path TO " + validated);
+        jdbcTemplate.execute("SET search_path TO " + validated + ", public");
         log.debug("search_path geçişi: {} şemasına yapıldı", validated);
     }
 }

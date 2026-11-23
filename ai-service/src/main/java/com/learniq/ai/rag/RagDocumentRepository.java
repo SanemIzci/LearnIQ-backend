@@ -75,6 +75,67 @@ public class RagDocumentRepository {
     }
 
     /**
+     * Kiracı şemasında pgvector eklentisi aktifse embedding sütununu ve HNSW indeksini
+     * belirtilen boyutta oluşturur / doğrular (idempotent).
+     */
+    public void ensureEmbeddingColumn(String tenantSchema, int dimensions) {
+        String validated = TenantSchemaValidator.requireValid(tenantSchema);
+        try {
+            Boolean hasVector = jdbcTemplate.queryForObject(
+                    "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')",
+                    Boolean.class);
+            if (!Boolean.TRUE.equals(hasVector)) {
+                log.warn("pgvector extension DB'de kurulu değil, embedding sütunu oluşturulamaz: schema={}", validated);
+                return;
+            }
+
+            String currentType = jdbcTemplate.query(
+                    """
+                    SELECT format_type(a.atttypid, a.atttypmod)
+                    FROM pg_attribute a
+                    JOIN pg_class c ON a.attrelid = c.oid
+                    JOIN pg_namespace n ON c.relnamespace = n.oid
+                    WHERE n.nspname = ? AND c.relname = 'rag_documents' AND a.attname = 'embedding' AND NOT a.attisdropped
+                    """,
+                    rs -> rs.next() ? rs.getString(1) : null,
+                    validated);
+
+            String expectedType = "vector(" + dimensions + ")";
+            // Tip, uzantının kurulu olduğu şemayla nitelikli yazılır; böylece havuz
+            // bağlantısının search_path'i ne olursa olsun çözümlenir.
+            String vectorSchema = jdbcTemplate.queryForObject(
+                    "SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace "
+                            + "WHERE e.extname = 'vector'",
+                    String.class);
+            String qualifiedType = TenantSchemaValidator.requireValid(vectorSchema) + ".vector(" + dimensions + ")";
+
+            if (currentType == null) {
+                jdbcTemplate.execute("ALTER TABLE " + validated + ".rag_documents ADD COLUMN IF NOT EXISTS embedding " + qualifiedType);
+                log.info("Embedding sütunu eklendi: schema={} tip={}", validated, expectedType);
+            } else if (!expectedType.equalsIgnoreCase(currentType)) {
+                log.info("Embedding sütun boyutu güncelleniyor: schema={} eski_tip={} yeni_tip={}", validated, currentType, expectedType);
+                jdbcTemplate.execute("DROP INDEX IF EXISTS " + validated + ".idx_rag_documents_embedding");
+                jdbcTemplate.execute("DROP INDEX IF EXISTS " + validated + ".idx_rag_documents_embedding_1536");
+                jdbcTemplate.execute("DROP INDEX IF EXISTS " + validated + ".idx_rag_documents_embedding_768");
+                jdbcTemplate.execute("ALTER TABLE " + validated + ".rag_documents ALTER COLUMN embedding TYPE " + qualifiedType + " USING NULL");
+            }
+
+            try {
+                jdbcTemplate.execute("CREATE INDEX IF NOT EXISTS idx_rag_documents_embedding_" + dimensions +
+                        " ON " + validated + ".rag_documents USING hnsw (embedding vector_cosine_ops)");
+            } catch (Exception idxEx) {
+                log.debug("HNSW indeksi oluşturulamadı (opsiyonel): {}", idxEx.getMessage());
+            }
+
+            log.info("Embedding sütunu doğrulandı/oluşturuldu: schema={} dim={}", validated, dimensions);
+        } catch (Exception e) {
+            Throwable root = org.springframework.core.NestedExceptionUtils.getMostSpecificCause(e);
+            log.warn("Embedding sütunu oluşturulurken hata: schema={} dim={} → {} | kök neden: {}",
+                    validated, dimensions, e.getMessage(), root.getMessage());
+        }
+    }
+
+    /**
      * Version-aware upsert. DB koşulu: yalnız saklanan version <= gelen version ise yazar.
      * Böylece eşzamanlı yazımlarda en yüksek version kazanır; bayat yazım reddedilir.
      */
@@ -314,8 +375,7 @@ public class RagDocumentRepository {
                 SELECT source_type, source_id, content
                 FROM %s.rag_documents
                 WHERE deleted_at IS NULL
-                  AND embedding IS NOT NULL
-                  AND (embedding_model IS NULL OR embedding_model <> ?)
+                  AND (embedding IS NULL OR embedding_model IS NULL OR embedding_model <> ?)
                 ORDER BY created_at
                 LIMIT ?
                 """.formatted(validated),
