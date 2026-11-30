@@ -57,4 +57,22 @@ class ChatEntityResolverTest {
         Resolved r = ChatEntityResolver.match("112-A sınıfı", List.of(c12a), List.of());
         assertThat(r.classrooms()).isEmpty();
     }
+
+    @Test
+    @DisplayName("Türkçe iyelik ekli öğrenci adı (Emre Yıldırım'ın) ve aksansız yazım deterministik eşleşir")
+    void resolvesTurkishStudentNames() {
+        Named emre = new Named(UUID.randomUUID(), "Emre Yıldırım");
+        Named arda = new Named(UUID.randomUUID(), "Arda Şen");
+
+        Resolved r = ChatEntityResolver.match(
+                "Emre Yıldırım'ın 2026 TYT Deneme 2 sınavındaki netleri kaçtır?",
+                List.of(c12a, c12b), List.of(mat, fiz), List.of(emre, arda));
+        assertThat(r.students()).containsExactly(emre);
+
+        List<Named> asciiMatch = ChatEntityResolver.matchStudents("emre yildirim", List.of(emre, arda), true);
+        assertThat(asciiMatch).containsExactly(emre);
+
+        List<Named> partialMatch = ChatEntityResolver.matchStudents("Arda", List.of(emre, arda), true);
+        assertThat(partialMatch).containsExactly(arda);
+    }
 }

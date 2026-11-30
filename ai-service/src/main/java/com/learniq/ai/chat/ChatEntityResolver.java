@@ -31,9 +31,13 @@ public class ChatEntityResolver {
 
     public record Named(UUID id, String name) {}
 
-    public record Resolved(List<Named> classrooms, List<Named> subjects) {
+    public record Resolved(List<Named> classrooms, List<Named> subjects, List<Named> students) {
+        public Resolved(List<Named> classrooms, List<Named> subjects) {
+            this(classrooms, subjects, List.of());
+        }
+
         public static Resolved empty() {
-            return new Resolved(List.of(), List.of());
+            return new Resolved(List.of(), List.of(), List.of());
         }
 
         /** Mesajda tek bir sınıf geçiyorsa kimliği, aksi halde null. */
@@ -47,7 +51,7 @@ public class ChatEntityResolver {
         }
 
         public boolean isEmpty() {
-            return classrooms.isEmpty() && subjects.isEmpty();
+            return classrooms.isEmpty() && subjects.isEmpty() && students.isEmpty();
         }
     }
 
@@ -60,10 +64,114 @@ public class ChatEntityResolver {
             String schema = TenantSchemaValidator.requireValid(tenantSchema);
             List<Named> classrooms = load(schema, "classrooms");
             List<Named> subjects = load(schema, "subjects");
-            return match(message, classrooms, subjects);
+            List<Named> students = loadStudents(schema);
+            return match(message, classrooms, subjects, students);
         } catch (RuntimeException e) {
-            log.warn("Sınıf/ders çözümleme atlandı: {}", e.getMessage());
+            log.warn("Sınıf/ders/öğrenci çözümleme atlandı: {}", e.getMessage());
             return Resolved.empty();
+        }
+    }
+
+    /** Bir öğrenci adını veya UUID metnini deterministik olarak eşleşen öğrenci(ler)e çözer. */
+    public List<Named> resolveStudents(String tenantSchema, String nameOrUuid) {
+        if (nameOrUuid == null || nameOrUuid.isBlank()) {
+            return List.of();
+        }
+        try {
+            String schema = TenantSchemaValidator.requireValid(tenantSchema);
+            List<Named> students = loadStudents(schema);
+            UUID parsed = tryParseUuid(nameOrUuid);
+            if (parsed != null) {
+                return students.stream().filter(s -> parsed.equals(s.id())).toList();
+            }
+            return matchStudents(nameOrUuid, students, true);
+        } catch (RuntimeException e) {
+            log.warn("Öğrenci adı çözümlenemedi ({}): {}", nameOrUuid, e.getMessage());
+            return List.of();
+        }
+    }
+
+    /** Bir sınav başlığını veya UUID metnini deterministik olarak exam UUID'sine çözer. */
+    public UUID resolveExamId(String tenantSchema, String titleOrUuid) {
+        UUID parsed = tryParseUuid(titleOrUuid);
+        if (parsed != null) {
+            return parsed;
+        }
+        if (titleOrUuid == null || titleOrUuid.isBlank()) {
+            return null;
+        }
+        try {
+            String schema = TenantSchemaValidator.requireValid(tenantSchema);
+            List<Named> exams = jdbcTemplate.query(
+                    "SELECT id, title FROM " + schema + ".exams ORDER BY exam_date DESC, id DESC",
+                    (rs, rowNum) -> new Named(UUID.fromString(rs.getString("id")), rs.getString("title")));
+            List<String> queryTokens = tokens(titleOrUuid);
+            for (Named exam : exams) {
+                if (exam.name() != null && containsPhrase(queryTokens, compact(exam.name()))) {
+                    return exam.id();
+                }
+            }
+            String compactQuery = compact(titleOrUuid);
+            if (compactQuery.length() >= 4) {
+                for (Named exam : exams) {
+                    if (exam.name() != null && containsPhrase(tokens(exam.name()), compactQuery)) {
+                        return exam.id();
+                    }
+                }
+            }
+            return null;
+        } catch (RuntimeException e) {
+            log.warn("Sınav başlığı çözümlenemedi ({}): {}", titleOrUuid, e.getMessage());
+            return null;
+        }
+    }
+
+    /** Tek bir sınıf adını veya UUID metnini deterministik olarak classroom UUID'sine çözer. */
+    public UUID resolveClassroomId(String tenantSchema, String nameOrUuid) {
+        UUID parsed = tryParseUuid(nameOrUuid);
+        if (parsed != null) {
+            return parsed;
+        }
+        if (nameOrUuid == null || nameOrUuid.isBlank()) {
+            return null;
+        }
+        try {
+            String schema = TenantSchemaValidator.requireValid(tenantSchema);
+            Resolved matched = match(nameOrUuid, load(schema, "classrooms"), List.of());
+            return matched.classrooms().isEmpty() ? null : matched.classrooms().get(0).id();
+        } catch (RuntimeException e) {
+            log.warn("Sınıf adı çözümlenemedi ({}): {}", nameOrUuid, e.getMessage());
+            return null;
+        }
+    }
+
+    /** Tek bir ders adını veya UUID metnini deterministik olarak subject UUID'sine çözer. */
+    public UUID resolveSubjectId(String tenantSchema, String nameOrUuid) {
+        UUID parsed = tryParseUuid(nameOrUuid);
+        if (parsed != null) {
+            return parsed;
+        }
+        if (nameOrUuid == null || nameOrUuid.isBlank()) {
+            return null;
+        }
+        try {
+            String schema = TenantSchemaValidator.requireValid(tenantSchema);
+            Resolved matched = match(nameOrUuid, List.of(), load(schema, "subjects"));
+            return matched.subjects().isEmpty() ? null : matched.subjects().get(0).id();
+        } catch (RuntimeException e) {
+            log.warn("Ders adı çözümlenemedi ({}): {}", nameOrUuid, e.getMessage());
+            return null;
+        }
+    }
+
+    private static UUID tryParseUuid(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        try {
+            return UUID.fromString(value.trim());
+        } catch (IllegalArgumentException e) {
+            return null;
         }
     }
 
@@ -73,8 +181,18 @@ public class ChatEntityResolver {
                 (rs, rowNum) -> new Named(UUID.fromString(rs.getString("id")), rs.getString("name")));
     }
 
+    private List<Named> loadStudents(String schema) {
+        return jdbcTemplate.query(
+                "SELECT id, full_name FROM " + schema + ".users WHERE role = 'STUDENT' AND active = TRUE",
+                (rs, rowNum) -> new Named(UUID.fromString(rs.getString("id")), rs.getString("full_name")));
+    }
+
     /** Saf eşleştirme mantığı (DB'siz test edilebilir). */
     static Resolved match(String message, List<Named> classrooms, List<Named> subjects) {
+        return match(message, classrooms, subjects, List.of());
+    }
+
+    static Resolved match(String message, List<Named> classrooms, List<Named> subjects, List<Named> students) {
         List<String> tokens = tokens(message);
 
         List<Named> matchedClassrooms = new ArrayList<>();
@@ -95,7 +213,43 @@ public class ChatEntityResolver {
             }
         }
         List<Named> matchedSubjects = exact.isEmpty() ? stem : exact;
-        return new Resolved(List.copyOf(matchedClassrooms), List.copyOf(matchedSubjects));
+        List<Named> matchedStudents = matchStudents(message, students, false);
+        return new Resolved(List.copyOf(matchedClassrooms), List.copyOf(matchedSubjects), List.copyOf(matchedStudents));
+    }
+
+    /**
+     * Mesajda veya doğrudan öğrenci adı sorgusunda geçen öğrencileri Türkçe duyarlı eşleştirir.
+     * Türkçe iyelik/hal ekleri ("Emre Yıldırım'ın" → ["emre","yildirim","in"]) token bölmesiyle
+     * otomatik ayrıldığı için containsPhrase tam adı güvenle yakalar.
+     */
+    static List<Named> matchStudents(String text, List<Named> students, boolean allowPartialQuery) {
+        if (text == null || text.isBlank() || students == null || students.isEmpty()) {
+            return List.of();
+        }
+        List<String> textTokens = tokens(text);
+        List<Named> exact = new ArrayList<>();
+        for (Named st : students) {
+            if (st.name() == null || st.name().isBlank()) continue;
+            if (containsPhrase(textTokens, compact(st.name()))) {
+                exact.add(st);
+            }
+        }
+        if (!exact.isEmpty() || !allowPartialQuery) {
+            return exact;
+        }
+        // Doğrudan tool parametresinde yalnızca ad veya soyad verildiyse (ör. "Emre") yedek eşleşme
+        String compactQuery = compact(text);
+        if (compactQuery.length() < 3) {
+            return List.of();
+        }
+        List<Named> partial = new ArrayList<>();
+        for (Named st : students) {
+            if (st.name() == null || st.name().isBlank()) continue;
+            if (containsPhrase(tokens(st.name()), compactQuery)) {
+                partial.add(st);
+            }
+        }
+        return partial;
     }
 
     /** Ardışık en çok MAX_WINDOW token'ın birleşimi aranan ifadeye eşit mi ("12","a" → "12a"). */

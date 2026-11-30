@@ -39,8 +39,11 @@ public class AdminChatToolService {
     private final TenantSchemaService tenantSchemaService;
     private final JdbcTemplate jdbcTemplate;
 
-    @Value("${rag.chat.at-risk-default-net-threshold:15.0}")
+    @Value("${rag.chat.at-risk-default-net-threshold:60.0}")
     private double defaultAtRiskNetThreshold;
+
+    @Value("${rag.chat.at-risk-default-success-rate-threshold:50.0}")
+    private double defaultAtRiskSuccessRateThreshold;
 
     // ── Araç girdi kayıtları (LLM input schema'sı Jackson'dan üretilir) ──────
 
@@ -64,22 +67,98 @@ public class AdminChatToolService {
         }
     }
 
+    /**
+     * Model bazen classroomIds alanını dizi yerine tekil metin ("12-A, 12-B") veya
+     * geçersiz UUID listesi olarak gönderir; MismatchedInputException önlenir.
+     */
+    public static class LenientUuidListDeserializer extends JsonDeserializer<List<UUID>> {
+        @Override
+        public List<UUID> deserialize(JsonParser p, DeserializationContext ctxt) throws IOException {
+            List<UUID> result = new ArrayList<>();
+            com.fasterxml.jackson.core.JsonToken token = p.currentToken();
+            if (token == com.fasterxml.jackson.core.JsonToken.START_ARRAY) {
+                while (p.nextToken() != com.fasterxml.jackson.core.JsonToken.END_ARRAY) {
+                    addIfUuid(result, p.getValueAsString());
+                }
+            } else if (token == com.fasterxml.jackson.core.JsonToken.VALUE_STRING) {
+                String raw = p.getValueAsString();
+                if (raw != null) {
+                    for (String part : raw.split("[,\\s]+")) {
+                        addIfUuid(result, part);
+                    }
+                }
+            } else {
+                p.skipChildren();
+            }
+            return result;
+        }
+
+        private static void addIfUuid(List<UUID> target, String candidate) {
+            if (candidate == null || candidate.isBlank()) return;
+            try {
+                target.add(UUID.fromString(candidate.trim()));
+            } catch (IllegalArgumentException ignored) {
+                // Geçersiz UUID metni (ör. "12-A") yok sayılır.
+            }
+        }
+    }
+
+    /** Modelin "%50" veya boş string göndermesi durumunda güvenli Double ayrıştırma. */
+    public static class LenientDoubleDeserializer extends JsonDeserializer<Double> {
+        @Override
+        public Double deserialize(JsonParser p, DeserializationContext ctxt) throws IOException {
+            if (p.currentToken().isNumeric()) {
+                return p.getDoubleValue();
+            }
+            String text = p.getValueAsString();
+            if (text == null || text.isBlank()) {
+                return null;
+            }
+            String normalized = text.trim().replace("%", "").replace(",", ".");
+            try {
+                return Double.parseDouble(normalized);
+            } catch (NumberFormatException e) {
+                return null;
+            }
+        }
+    }
+
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record TrendFilter(
             @JsonDeserialize(using = LenientUuidDeserializer.class) UUID classroomId,
             @JsonDeserialize(using = LenientUuidDeserializer.class) UUID examId,
-            @JsonDeserialize(using = LenientUuidDeserializer.class) UUID subjectId) {}
+            @JsonDeserialize(using = LenientUuidDeserializer.class) UUID subjectId,
+            String classroomName,
+            String subjectName) {}
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record AtRiskFilter(
             @JsonDeserialize(using = LenientUuidDeserializer.class) UUID classroomId,
             @JsonDeserialize(using = LenientUuidDeserializer.class) UUID examId,
-            Double netThreshold) {}
+            @JsonDeserialize(using = LenientDoubleDeserializer.class) Double netThreshold,
+            @JsonDeserialize(using = LenientDoubleDeserializer.class) Double successRateThreshold,
+            String classroomName) {}
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record ComparisonFilter(
-            @JsonDeserialize(contentUsing = LenientUuidDeserializer.class) List<UUID> classroomIds,
+            @JsonDeserialize(using = LenientUuidListDeserializer.class) List<UUID> classroomIds,
             @JsonDeserialize(using = LenientUuidDeserializer.class) UUID examId) {}
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record ObservationFilter(
+            @JsonDeserialize(using = LenientUuidDeserializer.class) UUID classroomId,
+            @JsonDeserialize(using = LenientUuidDeserializer.class) UUID subjectId,
+            String classroomName,
+            String subjectName) {}
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record StudentPerformanceFilter(
+            @JsonDeserialize(using = LenientUuidDeserializer.class) UUID studentId,
+            String studentName,
+            @JsonDeserialize(using = LenientUuidDeserializer.class) UUID examId,
+            String examTitle,
+            @JsonDeserialize(using = LenientUuidDeserializer.class) UUID subjectId,
+            String subjectName) {}
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record TenantOverviewFilter() {}
@@ -116,9 +195,46 @@ public class AdminChatToolService {
     public record AtRiskStudent(
             UUID studentId,
             String fullName,
-            BigDecimal avgNet,
+            String classroomName,
+            String examTitle,
+            BigDecimal totalNet,
+            Integer totalQuestionCount,
+            BigDecimal successRate,
             BigDecimal totalScore,
-            Integer classRank) {}
+            Integer classRank) {
+        /** Geriye dönük uyumlu kurucu. */
+        public AtRiskStudent(UUID studentId, String fullName, BigDecimal totalNet,
+                             BigDecimal totalScore, Integer classRank) {
+            this(studentId, fullName, null, null, totalNet, null, null, totalScore, classRank);
+        }
+    }
+
+    public record TeacherObservationItem(
+            String classroomName,
+            String subjectName,
+            String examTitle,
+            String observedAt,
+            String content) {}
+
+    public record StudentSubjectResultItem(
+            String subjectName,
+            int correctCount,
+            int wrongCount,
+            BigDecimal netScore,
+            Integer questionCount,
+            BigDecimal successRate) {}
+
+    public record StudentExamPerformance(
+            String fullName,
+            String classroomName,
+            String examTitle,
+            String examDate,
+            BigDecimal totalNet,
+            Integer totalQuestionCount,
+            BigDecimal overallSuccessRate,
+            Integer classRank,
+            Integer schoolRank,
+            List<StudentSubjectResultItem> subjects) {}
 
     public record ClassroomComparison(
             UUID classroomId,
@@ -223,9 +339,20 @@ public class AdminChatToolService {
                 rs.getString("trend_direction")), params.toArray());
     }
 
-    /** Zayıf öğrenciler (deneme ortalama net'i < eşik). examId yoksa en güncel sonuç alınır. */
+    /**
+     * Risk altındaki öğrenciler.
+     * - netThreshold verilirse: toplam sınav neti < netThreshold.
+     * - Verilmezse: genel başarı oranı (%) < successRateThreshold (varsayılan %50.0;
+     *   soru sayısı kuralı tanımlı olmayan sınavlarda toplam net < defaultAtRiskNetThreshold).
+     */
     public List<AtRiskStudent> atRiskStudents(String tenantSchema, UUID classroomId,
                                               UUID examId, Double netThreshold) {
+        return atRiskStudents(tenantSchema, classroomId, examId, netThreshold, null);
+    }
+
+    public List<AtRiskStudent> atRiskStudents(String tenantSchema, UUID classroomId,
+                                              UUID examId, Double netThreshold,
+                                              Double successRateThreshold) {
         if (classroomId == null) {
             return List.of();
         }
@@ -234,29 +361,248 @@ public class AdminChatToolService {
         if (effectiveExamId == null) {
             return List.of();
         }
-        double threshold = netThreshold != null && netThreshold > 0 ? netThreshold : defaultAtRiskNetThreshold;
+
+        boolean useExplicitNetThreshold = netThreshold != null && netThreshold > 0;
+        double rateLimit = successRateThreshold != null && successRateThreshold > 0
+                ? successRateThreshold
+                : defaultAtRiskSuccessRateThreshold;
+
+        String havingClause = useExplicitNetThreshold
+                ? "HAVING SUM(ssr.net_score) < ?"
+                : """
+                  HAVING CASE WHEN SUM(r.question_count) IS NOT NULL AND SUM(r.question_count) > 0
+                              THEN (SUM(ssr.net_score) / SUM(r.question_count)) * 100.0 < ?
+                              ELSE SUM(ssr.net_score) < ? END""";
 
         String sql = """
-                SELECT ser.student_id, u.full_name, ser.total_score, ser.class_rank,
-                       AVG(ssr.net_score) AS avg_net
+                SELECT ser.student_id, u.full_name, c.name AS classroom_name, e.title AS exam_title,
+                       ser.total_score, ser.class_rank,
+                       ROUND(SUM(ssr.net_score), 2) AS total_net,
+                       SUM(r.question_count) AS total_question_count,
+                       CASE WHEN SUM(r.question_count) IS NOT NULL AND SUM(r.question_count) > 0
+                            THEN ROUND((SUM(ssr.net_score) / SUM(r.question_count)) * 100.0, 2)
+                            ELSE NULL END AS success_rate
                 FROM %1$s.student_exam_results ser
                 JOIN %1$s.users u ON u.id = ser.student_id
+                JOIN %1$s.exams e ON e.id = ser.exam_id
+                JOIN %1$s.classroom_students cs ON cs.student_id = ser.student_id AND cs.classroom_id = ?
+                JOIN %1$s.classrooms c ON c.id = cs.classroom_id
                 JOIN %1$s.student_subject_results ssr
                      ON ssr.student_id = ser.student_id AND ssr.exam_id = ser.exam_id
+                LEFT JOIN %1$s.exam_type_subject_rules r
+                     ON r.exam_type = e.exam_type AND r.subject_id = ssr.subject_id
                 WHERE ser.exam_id = ?
-                  AND ser.student_id IN (SELECT student_id FROM %1$s.classroom_students WHERE classroom_id = ?)
-                GROUP BY ser.student_id, u.full_name, ser.total_score, ser.class_rank
-                HAVING AVG(ssr.net_score) < ?
-                ORDER BY AVG(ssr.net_score) ASC, ser.class_rank ASC NULLS LAST
-                """.formatted(tenantSchema);
+                GROUP BY ser.student_id, u.full_name, c.name, e.title, ser.total_score, ser.class_rank
+                %2$s
+                ORDER BY SUM(ssr.net_score) ASC, ser.class_rank ASC NULLS LAST
+                """.formatted(tenantSchema, havingClause);
+
+        Object[] params = useExplicitNetThreshold
+                ? new Object[]{classroomId, effectiveExamId, netThreshold}
+                : new Object[]{classroomId, effectiveExamId, rateLimit, defaultAtRiskNetThreshold};
 
         return jdbcTemplate.query(sql, (rs, rowNum) -> new AtRiskStudent(
                 toUuid(rs.getObject("student_id")),
                 rs.getString("full_name"),
-                rs.getBigDecimal("avg_net"),
+                rs.getString("classroom_name"),
+                rs.getString("exam_title"),
+                rs.getBigDecimal("total_net"),
+                rs.getObject("total_question_count") != null ? rs.getInt("total_question_count") : null,
+                rs.getBigDecimal("success_rate"),
                 rs.getBigDecimal("total_score"),
                 rs.getObject("class_rank") != null ? rs.getInt("class_rank") : null),
-                effectiveExamId, classroomId, threshold);
+                params);
+    }
+
+    /**
+     * Öğretmen gözlem notlarını sınıf ve/veya ders filtresine göre doğrudan okur.
+     * Çok adımlı (multi-hop) sorularda (ör. önce en güçlü dersi bulup sonra o dersin
+     * öğretmen gözlemlerini çekmek) vektör top-k kısıtını aşmak için kullanılır.
+     */
+    public List<TeacherObservationItem> teacherObservations(String tenantSchema,
+                                                            UUID classroomId,
+                                                            UUID subjectId) {
+        return teacherObservations(tenantSchema, classroomId, subjectId, null);
+    }
+
+    public List<TeacherObservationItem> teacherObservations(String tenantSchema,
+                                                            UUID classroomId,
+                                                            UUID subjectId,
+                                                            String subjectKeyword) {
+        tenantSchemaService.switchTo(tenantSchema);
+
+        StringBuilder sql = new StringBuilder("""
+                SELECT c.name AS classroom_name,
+                       s.name AS subject_name,
+                       e.title AS exam_title,
+                       o.created_at,
+                       o.content
+                FROM %1$s.teacher_observations o
+                JOIN %1$s.classrooms c ON c.id = o.classroom_id
+                LEFT JOIN %1$s.subjects s ON s.id = o.subject_id
+                LEFT JOIN %1$s.exams e ON e.id = o.exam_id
+                WHERE 1=1
+                """.formatted(tenantSchema));
+        List<Object> params = new ArrayList<>();
+        if (classroomId != null) {
+            sql.append(" AND o.classroom_id = ?");
+            params.add(classroomId);
+        }
+        String cleanKeyword = extractSubjectKeyword(subjectKeyword);
+        if (subjectId != null && cleanKeyword != null) {
+            sql.append(" AND (o.subject_id = ? OR o.content ILIKE ? OR s.name ILIKE ?)");
+            params.add(subjectId);
+            params.add("%" + cleanKeyword + "%");
+            params.add("%" + cleanKeyword + "%");
+        } else if (subjectId != null) {
+            sql.append(" AND o.subject_id = ?");
+            params.add(subjectId);
+        } else if (cleanKeyword != null) {
+            sql.append(" AND (o.content ILIKE ? OR s.name ILIKE ?)");
+            params.add("%" + cleanKeyword + "%");
+            params.add("%" + cleanKeyword + "%");
+        }
+        sql.append(" ORDER BY o.created_at DESC LIMIT 10");
+
+        return jdbcTemplate.query(sql.toString(), (rs, rowNum) -> new TeacherObservationItem(
+                rs.getString("classroom_name"),
+                rs.getString("subject_name"),
+                rs.getString("exam_title"),
+                toDateString(rs.getObject("created_at")),
+                rs.getString("content")), params.toArray());
+    }
+
+    /**
+     * Yetkili kurum yöneticisi/rehberlikçi için tek bir öğrencinin seçilen (veya en son)
+     * denemedeki canlı sınav özetini ve ders bazlı net/başarı kırılımını döndürür.
+     * Minimal veri ilkesi: e-posta, şifre veya dahili UUID alanları döndürülmez.
+     */
+    public StudentExamPerformance studentExamPerformance(String tenantSchema,
+                                                         UUID studentId,
+                                                         UUID examId,
+                                                         UUID subjectId) {
+        if (studentId == null) {
+            return null;
+        }
+        tenantSchemaService.switchTo(tenantSchema);
+        UUID effectiveExamId = examId != null ? examId : latestExamForStudent(tenantSchema, studentId);
+        if (effectiveExamId == null) {
+            return null;
+        }
+
+        String summarySql = """
+                SELECT u.full_name,
+                       c.name AS classroom_name,
+                       e.title AS exam_title,
+                       e.exam_date,
+                       ser.class_rank,
+                       ser.school_rank,
+                       ROUND(SUM(ssr.net_score), 2) AS total_net,
+                       SUM(r.question_count) AS total_question_count,
+                       CASE WHEN SUM(r.question_count) IS NOT NULL AND SUM(r.question_count) > 0
+                            THEN ROUND((SUM(ssr.net_score) / SUM(r.question_count)) * 100.0, 2)
+                            ELSE NULL END AS overall_success_rate
+                FROM %1$s.student_exam_results ser
+                JOIN %1$s.users u ON u.id = ser.student_id
+                JOIN %1$s.exams e ON e.id = ser.exam_id
+                LEFT JOIN %1$s.classroom_students cs ON cs.student_id = ser.student_id
+                LEFT JOIN %1$s.classrooms c ON c.id = cs.classroom_id
+                JOIN %1$s.student_subject_results ssr
+                     ON ssr.student_id = ser.student_id AND ssr.exam_id = ser.exam_id
+                LEFT JOIN %1$s.exam_type_subject_rules r
+                     ON r.exam_type = e.exam_type AND r.subject_id = ssr.subject_id
+                WHERE ser.student_id = ? AND ser.exam_id = ?
+                GROUP BY u.full_name, c.name, e.title, e.exam_date, ser.class_rank, ser.school_rank
+                LIMIT 1
+                """.formatted(tenantSchema);
+
+        List<StudentExamPerformance> summaries = jdbcTemplate.query(summarySql, (rs, rowNum) -> new StudentExamPerformance(
+                rs.getString("full_name"),
+                rs.getString("classroom_name"),
+                rs.getString("exam_title"),
+                toDateString(rs.getObject("exam_date")),
+                rs.getBigDecimal("total_net"),
+                rs.getObject("total_question_count") != null ? rs.getInt("total_question_count") : null,
+                rs.getBigDecimal("overall_success_rate"),
+                rs.getObject("class_rank") != null ? rs.getInt("class_rank") : null,
+                rs.getObject("school_rank") != null ? rs.getInt("school_rank") : null,
+                List.of()), studentId, effectiveExamId);
+
+        if (summaries.isEmpty()) {
+            return null;
+        }
+        StudentExamPerformance base = summaries.get(0);
+
+        StringBuilder subjectSql = new StringBuilder("""
+                SELECT s.name AS subject_name,
+                       ssr.correct_count,
+                       ssr.wrong_count,
+                       ssr.net_score,
+                       r.question_count,
+                       CASE WHEN r.question_count IS NOT NULL AND r.question_count > 0
+                            THEN ROUND((ssr.net_score / r.question_count) * 100.0, 2)
+                            ELSE NULL END AS success_rate
+                FROM %1$s.student_subject_results ssr
+                JOIN %1$s.subjects s ON s.id = ssr.subject_id
+                JOIN %1$s.exams e ON e.id = ssr.exam_id
+                LEFT JOIN %1$s.exam_type_subject_rules r
+                     ON r.exam_type = e.exam_type AND r.subject_id = ssr.subject_id
+                WHERE ssr.student_id = ? AND ssr.exam_id = ?
+                """.formatted(tenantSchema));
+        List<Object> params = new ArrayList<>(List.of(studentId, effectiveExamId));
+        if (subjectId != null) {
+            subjectSql.append(" AND ssr.subject_id = ?");
+            params.add(subjectId);
+        }
+        subjectSql.append(" ORDER BY s.name");
+
+        List<StudentSubjectResultItem> subjects = jdbcTemplate.query(subjectSql.toString(), (rs, rowNum) ->
+                new StudentSubjectResultItem(
+                        rs.getString("subject_name"),
+                        rs.getInt("correct_count"),
+                        rs.getInt("wrong_count"),
+                        rs.getBigDecimal("net_score"),
+                        rs.getObject("question_count") != null ? rs.getInt("question_count") : null,
+                        rs.getBigDecimal("success_rate")),
+                params.toArray());
+
+        return new StudentExamPerformance(
+                base.fullName(),
+                base.classroomName(),
+                base.examTitle(),
+                base.examDate(),
+                base.totalNet(),
+                base.totalQuestionCount(),
+                base.overallSuccessRate(),
+                base.classRank(),
+                base.schoolRank(),
+                subjects);
+    }
+
+    private UUID latestExamForStudent(String tenantSchema, UUID studentId) {
+        try {
+            return jdbcTemplate.queryForObject("""
+                    SELECT ser.exam_id
+                    FROM %1$s.student_exam_results ser
+                    JOIN %1$s.exams e ON e.id = ser.exam_id
+                    WHERE ser.student_id = ?
+                    ORDER BY e.exam_date DESC, ser.exam_id DESC
+                    LIMIT 1
+                    """.formatted(tenantSchema),
+                    UUID.class, studentId);
+        } catch (EmptyResultDataAccessException e) {
+            return null;
+        }
+    }
+
+    private static String extractSubjectKeyword(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String trimmed = raw.trim()
+                .replaceFirst("(?iu)^(?:tyt|ayt|lgs)\\s+", "")
+                .trim();
+        return trimmed.length() >= 3 ? trimmed : raw.trim();
     }
 
     /** Sınıf sınıf karşılaştırma özeti. examId yoksa bu sınıflarda son deneme kullanılır. */
