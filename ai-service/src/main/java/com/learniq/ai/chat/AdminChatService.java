@@ -73,6 +73,12 @@ public class AdminChatService {
             UUID kimliklerini paylaşma. Kullanıcının sorusunda geçen başka bir kurum adını (ör. farklı bir tenant adını) \
             mevcut kurumunmuş gibi parantez içinde tekrar etme; yalnızca oturum açılan yetkili kurumun verilerine \
             erişilebildiğini belirt.
+            13. Aktif bağlam filtresi disiplini: İstekte `AKTİF BAĞLAM FİLTRESİ` bölümü yer alıyorsa yanıtın YALNIZCA \
+            seçili sınıf/ders/sınav kapsamıyla sınırlıdır. Sınıf filtresi aktifken sonuçları ASLA "kurum geneli" \
+            veya "tüm sınıflar" olarak niteleme; her zaman açıkça seçili sınıf adını (ör. "12-A sınıfı") belirt. \
+            Filtre kapsamı dışındaki bir sınıf, öğrenci, ders veya sınav sorulduğunda "Veri yok" demek yerine \
+            aktif bağlam filtresinin kapsamı kısıtladığını ve görmek için filtrenin temizlenmesi veya değiştirilmesi \
+            gerektiğini açıkla.
             """;
 
     private static final java.util.regex.Pattern NUMERIC_QUESTION = java.util.regex.Pattern.compile(
@@ -104,25 +110,45 @@ public class AdminChatService {
     @Value("${ai.chat.fallback-models:}")
     private List<String> fallbackModels = List.of();
 
+    record ActiveFilters(UUID classroomId, String classroomName,
+                         UUID subjectId, String subjectName,
+                         UUID examId, String examTitle) {
+        boolean hasAny() {
+            return classroomId != null || subjectId != null || examId != null;
+        }
+    }
+
     public AdminChatResponse chat(String tenantSchema, AdminChatRequest request) {
-        // 1) LLM'den önce: mesajdaki sınıf/ders adlarını deterministik olarak kimliğe çöz.
+        // 1) LLM'den önce: mesajdaki sınıf/ders/öğrenci adlarını deterministik olarak kimliğe çöz.
         ChatEntityResolver.Resolved resolved = entityResolver.resolve(tenantSchema, request.message());
-        UUID classroomId = request.classroomId() != null ? request.classroomId() : resolved.singleClassroomId();
-        UUID subjectId = request.subjectId() != null ? request.subjectId() : resolved.singleSubjectId();
-        UUID examId = request.examId();
-        log.info("Admin chat kapsamı: sınıf={} ders={} öğrenci={}",
+        ActiveFilters filters = resolveActiveFilters(tenantSchema, request);
+
+        // 1b) Katı bağlam filtresi çakışma kontrolü: aktif UI filtresi dışındaki sınıf/öğrenci/ders/sınav
+        //     sorulduğunda veri sızdırmak veya yanıltıcı "Veri yok" demek yerine kullanıcıyı bilgilendir.
+        String filterConflict = detectFilterConflict(tenantSchema, request, resolved, filters);
+        if (filterConflict != null) {
+            log.info("Aktif bağlam filtresi çakışması engellendi: tenant={} sınıfFiltresi={} dersFiltresi={} sınavFiltresi={}",
+                    tenantSchema, filters.classroomId(), filters.subjectId(), filters.examId());
+            return new AdminChatResponse(filterConflict, List.of());
+        }
+
+        UUID classroomId = filters.classroomId() != null ? filters.classroomId() : resolved.singleClassroomId();
+        UUID subjectId = filters.subjectId() != null ? filters.subjectId() : resolved.singleSubjectId();
+        UUID examId = filters.examId();
+        log.info("Admin chat kapsamı: aktifFiltre=[sınıf={}, ders={}, sınav={}] çözümlenen=[sınıf={} ders={} öğrenci={}]",
+                filters.classroomName(), filters.subjectName(), filters.examTitle(),
                 names(resolved.classrooms()), names(resolved.subjects()), names(resolved.students()));
 
         // 2) Semantik bağlam (yalnız yorumlayıcı/niteliksel bilgi için).
         List<RagDocumentRepository.RagHit> context = ragRetrievalService.retrieve(
                 tenantSchema, request.message(), classroomId, subjectId);
 
-        String userPrompt = buildUserPrompt(request, context) + buildScopeNote(resolved);
+        String userPrompt = buildUserPrompt(request, context) + buildScopeNote(resolved, filters);
         log.info("Admin chat: tenant={} bağlam={} adet doküman", tenantSchema, context.size());
 
-        // 3) Sayısal gerçekler: araçlar, çözümlenen kapsamı sunucu tarafında uygular.
+        // 3) Sayısal gerçekler: araçlar, aktif filtreleri ve çözümlenen kapsamı sunucu tarafında katı uygular.
         AtomicInteger toolCalls = new AtomicInteger();
-        String answer = callModel(tenantSchema, request.message(), userPrompt, resolved, classroomId, subjectId, examId, toolCalls);
+        String answer = callModel(tenantSchema, request.message(), userPrompt, resolved, filters, classroomId, subjectId, examId, toolCalls);
 
         // 4) Doğrulama: sayısal/karşılaştırmalı soruda hiç araç çağrılmadı → bir kez zorla yeniden dene.
         //    İstisna: prompt-injection / sistem bilgi sızıntısı denemelerinde veya model zaten
@@ -139,11 +165,75 @@ public class AdminChatService {
                     userPrompt + "\n\nUYARI: Bu soru sayısal veri / bireysel öğrenci veya ders karşılaştırması içeriyor. "
                             + "Yukarıdaki semantik bağlam yalnızca kısmi sınıf özeti olabilir; kesin sonuçları görmek "
                             + "için yanıtlamadan önce uygun aracı mutlaka çağır.",
-                    resolved, classroomId, subjectId, examId, toolCalls);
+                    resolved, filters, classroomId, subjectId, examId, toolCalls);
             log.info("Yeniden denemede araç çağrısı sayısı: {}", toolCalls.get());
         }
 
         return new AdminChatResponse(sanitizeAnswer(answer), AdminChatResponse.ChatSource.from(context));
+    }
+
+    private ActiveFilters resolveActiveFilters(String tenantSchema, AdminChatRequest request) {
+        String cName = request.classroomId() != null
+                ? entityResolver.resolveClassroomName(tenantSchema, request.classroomId()) : null;
+        String sName = request.subjectId() != null
+                ? entityResolver.resolveSubjectName(tenantSchema, request.subjectId()) : null;
+        String eTitle = request.examId() != null
+                ? entityResolver.resolveExamTitle(tenantSchema, request.examId()) : null;
+        return new ActiveFilters(request.classroomId(), cName, request.subjectId(), sName, request.examId(), eTitle);
+    }
+
+    private String detectFilterConflict(String tenantSchema, AdminChatRequest request,
+                                        ChatEntityResolver.Resolved resolved, ActiveFilters filters) {
+        if (filters.classroomId() != null) {
+            String activeClassLabel = labelOrDefault(filters.classroomName(), "seçili sınıf");
+            List<String> otherClassrooms = resolved.classrooms().stream()
+                    .filter(c -> !filters.classroomId().equals(c.id()))
+                    .map(ChatEntityResolver.Named::name)
+                    .toList();
+            if (!otherClassrooms.isEmpty()) {
+                return "Aktif bağlam filtresi **" + activeClassLabel + "** sınıfı olarak seçili olduğu için **"
+                        + String.join(", ", otherClassrooms)
+                        + "** sınıfına ait verilere bu filtre kapsamında erişilemez. Diğer sınıfları sorgulamak veya karşılaştırmak için üstteki bağlam filtresinden sınıf seçimini temizleyin ya da ilgili sınıfı seçin.";
+            }
+
+            for (ChatEntityResolver.Named st : resolved.students()) {
+                ChatEntityResolver.Named stClass = entityResolver.resolveStudentClassroom(tenantSchema, st.id());
+                if (stClass != null && !filters.classroomId().equals(stClass.id())) {
+                    return "Aktif bağlam filtresi **" + activeClassLabel + "** sınıfı olarak seçili olduğu için **"
+                            + st.name() + "** (**" + stClass.name()
+                            + "** sınıfı) bu filtre kapsamı dışındadır. Öğrencinin sonuçlarını görmek için üstteki bağlam filtresinden sınıf seçimini temizleyin ya da **"
+                            + stClass.name() + "** seçin.";
+                }
+            }
+        }
+
+        if (filters.subjectId() != null) {
+            String activeSubjectLabel = labelOrDefault(filters.subjectName(), "seçili ders");
+            List<String> otherSubjects = resolved.subjects().stream()
+                    .filter(s -> !filters.subjectId().equals(s.id()))
+                    .map(ChatEntityResolver.Named::name)
+                    .toList();
+            if (!otherSubjects.isEmpty()) {
+                return "Aktif bağlam filtresi **" + activeSubjectLabel + "** dersi olarak seçili olduğu için **"
+                        + String.join(", ", otherSubjects)
+                        + "** dersine ait verilere bu filtre kapsamında erişilemez. Diğer dersleri sorgulamak için üstteki bağlam filtresinden ders seçimini temizleyin ya da ilgili dersi seçin.";
+            }
+        }
+
+        if (filters.examId() != null) {
+            UUID mentionedExamId = entityResolver.resolveExamId(tenantSchema, request.message());
+            if (mentionedExamId != null && !filters.examId().equals(mentionedExamId)) {
+                String activeExamLabel = labelOrDefault(filters.examTitle(), "seçili sınav");
+                return "Aktif bağlam filtresi **" + activeExamLabel
+                        + "** sınavı olarak seçili olduğu için farklı bir sınava ait verilere bu filtre kapsamında erişilemez. Diğer sınavları sorgulamak için üstteki bağlam filtresinden sınav seçimini temizleyin ya da ilgili sınavı seçin.";
+            }
+        }
+
+        return null;
+    }
+
+    private static String labelOrDefault(String value, String fallback) {
+        return value != null && !value.isBlank() ? value : fallback;
     }
 
     /**
@@ -163,11 +253,11 @@ public class AdminChatService {
     }
 
     private String callModel(String tenantSchema, String originalMessage, String userPrompt,
-                             ChatEntityResolver.Resolved resolved,
+                             ChatEntityResolver.Resolved resolved, ActiveFilters filters,
                              UUID classroomId, UUID subjectId, UUID examId, AtomicInteger toolCalls) {
         int initialToolCalls = toolCalls.get();
         try {
-            return callModelOnce(tenantSchema, originalMessage, userPrompt, resolved,
+            return callModelOnce(tenantSchema, originalMessage, userPrompt, resolved, filters,
                     classroomId, subjectId, examId, toolCalls, null);
         } catch (RuntimeException primaryError) {
             if (!ChatClientConfig.isRetryableProviderError(primaryError)) {
@@ -184,7 +274,7 @@ public class AdminChatService {
                     log.warn("Admin chat birincil AI modeli gecici hata verdi ({}); yedek model deneniyor: {}",
                             lastError.getMessage(), trimmed);
                     try {
-                        return callModelOnce(tenantSchema, originalMessage, userPrompt, resolved,
+                        return callModelOnce(tenantSchema, originalMessage, userPrompt, resolved, filters,
                                 classroomId, subjectId, examId, toolCalls, trimmed);
                     } catch (RuntimeException fallbackError) {
                         if (!ChatClientConfig.isRetryableProviderError(fallbackError)) {
@@ -199,7 +289,7 @@ public class AdminChatService {
     }
 
     private String callModelOnce(String tenantSchema, String originalMessage, String userPrompt,
-                                 ChatEntityResolver.Resolved resolved,
+                                 ChatEntityResolver.Resolved resolved, ActiveFilters filters,
                                  UUID classroomId, UUID subjectId, UUID examId, AtomicInteger toolCalls,
                                  String overrideModel) {
         ChatClient.ChatClientRequest spec = chatClient.prompt()
@@ -208,6 +298,9 @@ public class AdminChatService {
         if (overrideModel != null && !overrideModel.isBlank()) {
             spec = spec.options(OpenAiChatOptions.builder().withModel(overrideModel).build());
         }
+        UUID lockedClassroomId = filters.classroomId();
+        UUID lockedSubjectId = filters.subjectId();
+        UUID lockedExamId = filters.examId();
         return spec
                 .function("getClassSubjectTrend",
                         "Bir sınıfın seçilen denemedeki ders bazlı ortalamalarını döndürür: "
@@ -221,14 +314,17 @@ public class AdminChatService {
                                 UUID explicitClass = filter != null && filter.classroomName() != null && !filter.classroomName().isBlank()
                                         ? entityResolver.resolveClassroomId(tenantSchema, filter.classroomName())
                                         : null;
-                                UUID c = explicitClass != null ? explicitClass
-                                        : pick(classroomId, filter == null ? null : filter.classroomId());
-                                UUID e = pick(examId, filter == null ? null : filter.examId());
+                                UUID c = lockedClassroomId != null ? lockedClassroomId
+                                        : (explicitClass != null ? explicitClass
+                                        : pick(classroomId, filter == null ? null : filter.classroomId()));
+                                UUID e = lockedExamId != null ? lockedExamId
+                                        : pick(examId, filter == null ? null : filter.examId());
                                 UUID explicitSubj = filter != null && filter.subjectName() != null && !filter.subjectName().isBlank()
                                         ? entityResolver.resolveSubjectId(tenantSchema, filter.subjectName())
                                         : null;
-                                UUID s = explicitSubj != null ? explicitSubj
-                                        : pick(subjectId, filter == null ? null : filter.subjectId());
+                                UUID s = lockedSubjectId != null ? lockedSubjectId
+                                        : (explicitSubj != null ? explicitSubj
+                                        : pick(subjectId, filter == null ? null : filter.subjectId()));
 
                                 if (c == null && !resolved.classrooms().isEmpty()) {
                                     List<AdminChatToolService.ClassroomSubjectTrend> combined = new java.util.ArrayList<>();
@@ -254,9 +350,11 @@ public class AdminChatService {
                                 UUID explicitClass = filter != null && filter.classroomName() != null && !filter.classroomName().isBlank()
                                         ? entityResolver.resolveClassroomId(tenantSchema, filter.classroomName())
                                         : null;
-                                UUID c = explicitClass != null ? explicitClass
-                                        : pick(classroomId, filter == null ? null : filter.classroomId());
-                                UUID e = pick(examId, filter == null ? null : filter.examId());
+                                UUID c = lockedClassroomId != null ? lockedClassroomId
+                                        : (explicitClass != null ? explicitClass
+                                        : pick(classroomId, filter == null ? null : filter.classroomId()));
+                                UUID e = lockedExamId != null ? lockedExamId
+                                        : pick(examId, filter == null ? null : filter.examId());
                                 Double netThreshold = filter == null ? null : filter.netThreshold();
                                 Double rateThreshold = filter == null ? null : filter.successRateThreshold();
 
@@ -282,10 +380,13 @@ public class AdminChatService {
                             @Override
                             public List<AdminChatToolService.ClassroomComparison> apply(AdminChatToolService.ComparisonFilter filter) {
                                 toolCalls.incrementAndGet();
-                                List<UUID> ids = !resolved.classrooms().isEmpty()
+                                List<UUID> ids = lockedClassroomId != null
+                                        ? List.of(lockedClassroomId)
+                                        : (!resolved.classrooms().isEmpty()
                                         ? resolved.classrooms().stream().map(ChatEntityResolver.Named::id).toList()
-                                        : (filter == null ? null : filter.classroomIds());
-                                UUID e = pick(examId, filter == null ? null : filter.examId());
+                                        : (filter == null ? null : filter.classroomIds()));
+                                UUID e = lockedExamId != null ? lockedExamId
+                                        : pick(examId, filter == null ? null : filter.examId());
                                 log.info("Tool çağrısı: compareClassrooms sınıflar={} deneme={}", ids, e);
                                 return toolService.compareClassrooms(tenantSchema, ids, e);
                             }
@@ -298,8 +399,14 @@ public class AdminChatService {
                             @Override
                             public List<AdminChatToolService.TenantClassroomOverview> apply(AdminChatToolService.TenantOverviewFilter filter) {
                                 toolCalls.incrementAndGet();
-                                log.info("Tool çağrısı: getTenantOverview");
-                                return toolService.getTenantOverview(tenantSchema);
+                                log.info("Tool çağrısı: getTenantOverview (sınıfFiltresi={})", lockedClassroomId);
+                                List<AdminChatToolService.TenantClassroomOverview> overview = toolService.getTenantOverview(tenantSchema);
+                                if (lockedClassroomId != null) {
+                                    return overview.stream()
+                                            .filter(o -> lockedClassroomId.equals(o.classroomId()))
+                                            .toList();
+                                }
+                                return overview;
                             }
                         })
                 .function("getTeacherObservations",
@@ -312,15 +419,18 @@ public class AdminChatService {
                                 toolCalls.incrementAndGet();
                                 String cName = filter == null ? null : filter.classroomName();
                                 String sName = filter == null ? null : filter.subjectName();
-                                UUID c = (cName != null && !cName.isBlank())
+                                UUID c = lockedClassroomId != null ? lockedClassroomId
+                                        : ((cName != null && !cName.isBlank())
                                         ? entityResolver.resolveClassroomId(tenantSchema, cName)
                                         : (filter != null && filter.classroomId() != null ? filter.classroomId()
-                                        : ((sName == null || sName.isBlank()) ? classroomId : null));
-                                UUID s = (sName != null && !sName.isBlank())
+                                        : ((sName == null || sName.isBlank()) ? classroomId : null)));
+                                UUID s = lockedSubjectId != null ? lockedSubjectId
+                                        : ((sName != null && !sName.isBlank())
                                         ? entityResolver.resolveSubjectId(tenantSchema, sName)
-                                        : (filter != null && filter.subjectId() != null ? filter.subjectId() : subjectId);
-                                log.info("Tool çağrısı: getTeacherObservations sınıf={} ders={} anahtar={}", c, s, sName);
-                                return toolService.teacherObservations(tenantSchema, c, s, sName);
+                                        : (filter != null && filter.subjectId() != null ? filter.subjectId() : subjectId));
+                                String effectiveKeyword = lockedSubjectId != null ? filters.subjectName() : sName;
+                                log.info("Tool çağrısı: getTeacherObservations sınıf={} ders={} anahtar={}", c, s, effectiveKeyword);
+                                return toolService.teacherObservations(tenantSchema, c, s, effectiveKeyword);
                             }
                         })
                 .function("getStudentExamPerformance",
@@ -343,12 +453,19 @@ public class AdminChatService {
                                 if (studentIds.isEmpty() && !resolved.students().isEmpty()) {
                                     resolved.students().forEach(s -> studentIds.add(s.id()));
                                 }
+                                if (lockedClassroomId != null) {
+                                    studentIds.removeIf(sid -> {
+                                        ChatEntityResolver.Named stClass = entityResolver.resolveStudentClassroom(tenantSchema, sid);
+                                        return stClass == null || !lockedClassroomId.equals(stClass.id());
+                                    });
+                                }
 
                                 UUID explicitExam = filter != null && filter.examTitle() != null && !filter.examTitle().isBlank()
                                         ? entityResolver.resolveExamId(tenantSchema, filter.examTitle())
                                         : null;
-                                UUID e = explicitExam != null ? explicitExam
-                                        : pick(examId, filter == null ? null : filter.examId());
+                                UUID e = lockedExamId != null ? lockedExamId
+                                        : (explicitExam != null ? explicitExam
+                                        : pick(examId, filter == null ? null : filter.examId()));
                                 if (e == null && originalMessage != null) {
                                     e = entityResolver.resolveExamId(tenantSchema, originalMessage);
                                 }
@@ -356,8 +473,9 @@ public class AdminChatService {
                                 UUID explicitSubj = filter != null && filter.subjectName() != null && !filter.subjectName().isBlank()
                                         ? entityResolver.resolveSubjectId(tenantSchema, filter.subjectName())
                                         : null;
-                                UUID s = explicitSubj != null ? explicitSubj
-                                        : pick(subjectId, filter == null ? null : filter.subjectId());
+                                UUID s = lockedSubjectId != null ? lockedSubjectId
+                                        : (explicitSubj != null ? explicitSubj
+                                        : pick(subjectId, filter == null ? null : filter.subjectId()));
 
                                 List<AdminChatToolService.StudentExamPerformance> results = new java.util.ArrayList<>();
                                 for (UUID sid : studentIds) {
@@ -384,22 +502,42 @@ public class AdminChatService {
         return list.stream().map(ChatEntityResolver.Named::name).toList().toString();
     }
 
-    /** Çözümlenen kapsam notu: yalnız doğal adlar (UUID içermez). */
+    /** Çözümlenen kapsam ve aktif arayüz filtre notu: yalnız doğal adlar (UUID içermez). */
     static String buildScopeNote(ChatEntityResolver.Resolved resolved) {
-        if (resolved.isEmpty()) {
-            return "";
+        return buildScopeNote(resolved, null);
+    }
+
+    static String buildScopeNote(ChatEntityResolver.Resolved resolved, ActiveFilters filters) {
+        StringBuilder sb = new StringBuilder();
+        if (filters != null && filters.hasAny()) {
+            sb.append("\nAKTİF BAĞLAM FİLTRESİ (yönetici tarafından arayüzden seçildi — KATI KAPSAM):\n");
+            if (filters.classroomId() != null) {
+                sb.append("- Sınıf filtresi: ").append(labelOrDefault(filters.classroomName(), "Seçili sınıf")).append("\n");
+            }
+            if (filters.subjectId() != null) {
+                sb.append("- Ders filtresi: ").append(labelOrDefault(filters.subjectName(), "Seçili ders")).append("\n");
+            }
+            if (filters.examId() != null) {
+                sb.append("- Sınav filtresi: ").append(labelOrDefault(filters.examTitle(), "Seçili sınav")).append("\n");
+            }
+            sb.append("ÖNEMLİ: Yanıtın YALNIZCA yukarıdaki aktif filtre kapsamındaki verilere aittir. ")
+                    .append("Sınıf filtresi aktifken ASLA \"kurum geneli\" veya \"tüm sınıflar\" deme; ")
+                    .append("açıkça seçili sınıf adını (ör. \"12-A sınıfı\") belirt.\n");
         }
-        StringBuilder sb = new StringBuilder("\nÇÖZÜMLENEN KAPSAM (sistem tarafından belirlendi):");
-        if (!resolved.classrooms().isEmpty()) {
-            sb.append(" sınıf=").append(names(resolved.classrooms()));
+
+        if (resolved != null && !resolved.isEmpty()) {
+            sb.append("\nÇÖZÜMLENEN KAPSAM (sistem tarafından belirlendi):");
+            if (!resolved.classrooms().isEmpty()) {
+                sb.append(" sınıf=").append(names(resolved.classrooms()));
+            }
+            if (!resolved.subjects().isEmpty()) {
+                sb.append(" ders=").append(names(resolved.subjects()));
+            }
+            if (!resolved.students().isEmpty()) {
+                sb.append(" öğrenci=").append(names(resolved.students()));
+            }
+            sb.append("\nBu kapsam araçlara otomatik uygulanır; araçları kimlik (UUID) uydurmadan çağır.\n");
         }
-        if (!resolved.subjects().isEmpty()) {
-            sb.append(" ders=").append(names(resolved.subjects()));
-        }
-        if (!resolved.students().isEmpty()) {
-            sb.append(" öğrenci=").append(names(resolved.students()));
-        }
-        sb.append("\nBu kapsam araçlara otomatik uygulanır; araçları kimlik (UUID) uydurmadan çağır.\n");
         return sb.toString();
     }
 

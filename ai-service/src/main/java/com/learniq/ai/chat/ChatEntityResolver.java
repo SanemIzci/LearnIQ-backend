@@ -164,6 +164,58 @@ public class ChatEntityResolver {
         }
     }
 
+    /** Sınıf kimliğinin doğal adını (ör. "12-A") döndürür. */
+    public String resolveClassroomName(String tenantSchema, UUID classroomId) {
+        return querySingleLabel(tenantSchema, classroomId, "classrooms", "name", "Sınıf adı");
+    }
+
+    /** Ders kimliğinin doğal adını (ör. "Matematik") döndürür. */
+    public String resolveSubjectName(String tenantSchema, UUID subjectId) {
+        return querySingleLabel(tenantSchema, subjectId, "subjects", "name", "Ders adı");
+    }
+
+    /** Sınav kimliğinin başlığını döndürür. */
+    public String resolveExamTitle(String tenantSchema, UUID examId) {
+        return querySingleLabel(tenantSchema, examId, "exams", "title", "Sınav başlığı");
+    }
+
+    /** Bir öğrencinin kayıtlı olduğu sınıfı (id + ad) döndürür; yoksa null. */
+    public Named resolveStudentClassroom(String tenantSchema, UUID studentId) {
+        if (studentId == null) {
+            return null;
+        }
+        try {
+            String schema = TenantSchemaValidator.requireValid(tenantSchema);
+            List<Named> rows = jdbcTemplate.query(
+                    "SELECT c.id, c.name FROM " + schema + ".classroom_students cs "
+                            + "JOIN " + schema + ".classrooms c ON c.id = cs.classroom_id "
+                            + "WHERE cs.student_id = ? LIMIT 1",
+                    (rs, rowNum) -> new Named(UUID.fromString(rs.getString("id")), rs.getString("name")),
+                    studentId);
+            return rows.isEmpty() ? null : rows.get(0);
+        } catch (RuntimeException e) {
+            log.warn("Öğrenci sınıfı çözümlenemedi ({}): {}", studentId, e.getMessage());
+            return null;
+        }
+    }
+
+    private String querySingleLabel(String tenantSchema, UUID id, String table, String column, String logLabel) {
+        if (id == null) {
+            return null;
+        }
+        try {
+            String schema = TenantSchemaValidator.requireValid(tenantSchema);
+            List<String> rows = jdbcTemplate.query(
+                    "SELECT " + column + " FROM " + schema + "." + table + " WHERE id = ? LIMIT 1",
+                    (rs, rowNum) -> rs.getString(column),
+                    id);
+            return rows.isEmpty() ? null : rows.get(0);
+        } catch (RuntimeException e) {
+            log.warn("{} çözümlenemedi ({}): {}", logLabel, id, e.getMessage());
+            return null;
+        }
+    }
+
     private static UUID tryParseUuid(String value) {
         if (value == null || value.isBlank()) {
             return null;

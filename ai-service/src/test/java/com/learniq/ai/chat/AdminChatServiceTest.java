@@ -7,6 +7,7 @@ import com.learniq.ai.rag.RagDocumentRepository;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.ai.chat.client.ChatClient;
@@ -17,7 +18,10 @@ import java.util.UUID;
 
 import static org.assertj.core.api.AssertionsForInterfaceTypes.assertThat;
 import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -232,5 +236,144 @@ class AdminChatServiceTest {
                 null, null, null));
 
         assertThat(response.answer()).contains("paylaşılamaz");
+    }
+
+    @Test
+    @DisplayName("chat - katı sınıf filtresi aktifken farklı sınıf sorulursa RAG/LLM çağrılmadan filtre uyarısı döner")
+    void chat_strictClassroomFilter_blocksOtherClassroomMentionWithClearGuidance() {
+        ChatClient chatClient = mock(ChatClient.class, org.mockito.Mockito.RETURNS_DEEP_STUBS);
+        AdminChatService adminChatService = new AdminChatService(chatClient, ragRetrievalService, toolService, entityResolver);
+
+        UUID class12A = UUID.randomUUID();
+        UUID class12B = UUID.randomUUID();
+        when(entityResolver.resolveClassroomName(TENANT, class12A)).thenReturn("12-A");
+        when(entityResolver.resolve(TENANT, "12-B sınıfının son denemedeki TYT Fizik ortalaması kaçtır?"))
+                .thenReturn(new ChatEntityResolver.Resolved(
+                        List.of(new ChatEntityResolver.Named(class12B, "12-B")),
+                        List.of(),
+                        List.of()));
+
+        AdminChatResponse response = adminChatService.chat(TENANT, new AdminChatRequest(
+                "12-B sınıfının son denemedeki TYT Fizik ortalaması kaçtır?", class12A, null, null));
+
+        assertThat(response.answer())
+                .contains("12-A")
+                .contains("12-B")
+                .contains("bağlam filtresi");
+        assertThat(response.sources()).isEmpty();
+        verifyNoInteractions(ragRetrievalService, chatClient, toolService);
+    }
+
+    @Test
+    @DisplayName("chat - katı sınıf filtresi aktifken başka sınıftan öğrenci sorulursa net filtre uyarısı döner")
+    void chat_strictClassroomFilter_blocksStudentFromOtherClassroom() {
+        ChatClient chatClient = mock(ChatClient.class, org.mockito.Mockito.RETURNS_DEEP_STUBS);
+        AdminChatService adminChatService = new AdminChatService(chatClient, ragRetrievalService, toolService, entityResolver);
+
+        UUID class12A = UUID.randomUUID();
+        UUID class12B = UUID.randomUUID();
+        UUID emreId = UUID.randomUUID();
+        when(entityResolver.resolveClassroomName(TENANT, class12A)).thenReturn("12-A");
+        when(entityResolver.resolve(TENANT, "Emre Yıldırım'ın neti kaçtır?"))
+                .thenReturn(new ChatEntityResolver.Resolved(
+                        List.of(),
+                        List.of(),
+                        List.of(new ChatEntityResolver.Named(emreId, "Emre Yıldırım"))));
+        when(entityResolver.resolveStudentClassroom(TENANT, emreId))
+                .thenReturn(new ChatEntityResolver.Named(class12B, "12-B"));
+
+        AdminChatResponse response = adminChatService.chat(TENANT, new AdminChatRequest(
+                "Emre Yıldırım'ın neti kaçtır?", class12A, null, null));
+
+        assertThat(response.answer())
+                .contains("12-A")
+                .contains("Emre Yıldırım")
+                .contains("12-B")
+                .contains("bağlam filtresi");
+        assertThat(response.sources()).isEmpty();
+        verifyNoInteractions(ragRetrievalService, chatClient, toolService);
+    }
+
+    @Test
+    @DisplayName("chat - katı sınıf filtresi ile aynı sınıftaki öğrenci sorulursa normal akış ve aktif filtre notu uygulanır")
+    void chat_strictClassroomFilter_allowsStudentInSameClassroom() {
+        ChatClient chatClient = mock(ChatClient.class, org.mockito.Mockito.RETURNS_DEEP_STUBS);
+        AdminChatService adminChatService = new AdminChatService(chatClient, ragRetrievalService, toolService, entityResolver);
+
+        UUID class12A = UUID.randomUUID();
+        UUID burakId = UUID.randomUUID();
+        when(entityResolver.resolveClassroomName(TENANT, class12A)).thenReturn("12-A");
+        when(entityResolver.resolve(TENANT, "Burak Demir toplam kaç net yaptı?"))
+                .thenReturn(new ChatEntityResolver.Resolved(
+                        List.of(),
+                        List.of(),
+                        List.of(new ChatEntityResolver.Named(burakId, "Burak Demir"))));
+        when(entityResolver.resolveStudentClassroom(TENANT, burakId))
+                .thenReturn(new ChatEntityResolver.Named(class12A, "12-A"));
+        when(ragRetrievalService.retrieve(eq(TENANT), anyString(), eq(class12A), any()))
+                .thenReturn(List.of());
+
+        when(chatClient.prompt()
+                .system(AdminChatService.SYSTEM_PROMPT)
+                .user(anyString())
+                .function(anyString(), anyString(), any())
+                .function(anyString(), anyString(), any())
+                .function(anyString(), anyString(), any())
+                .function(anyString(), anyString(), any())
+                .function(anyString(), anyString(), any())
+                .function(anyString(), anyString(), any())
+                .call()
+                .content()).thenReturn("Veri yok.");
+
+        AdminChatResponse response = adminChatService.chat(TENANT, new AdminChatRequest(
+                "Burak Demir toplam kaç net yaptı?", class12A, null, null));
+
+        assertThat(response.answer()).isEqualTo("Veri yok.");
+        ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
+        verify(chatClient.prompt().system(AdminChatService.SYSTEM_PROMPT), atLeastOnce()).user(promptCaptor.capture());
+        assertThat(promptCaptor.getValue())
+                .contains("AKTİF BAĞLAM FİLTRESİ")
+                .contains("12-A");
+    }
+
+    @Test
+    @DisplayName("chat - katı ders filtresi aktifken farklı ders sorulursa RAG/LLM çağrılmadan uyarır")
+    void chat_strictSubjectFilter_blocksOtherSubjectMention() {
+        ChatClient chatClient = mock(ChatClient.class, org.mockito.Mockito.RETURNS_DEEP_STUBS);
+        AdminChatService adminChatService = new AdminChatService(chatClient, ragRetrievalService, toolService, entityResolver);
+
+        UUID matematikId = UUID.randomUUID();
+        UUID fizikId = UUID.randomUUID();
+        when(entityResolver.resolveSubjectName(TENANT, matematikId)).thenReturn("Matematik");
+        when(entityResolver.resolve(TENANT, "TYT Fizik ortalaması nedir?"))
+                .thenReturn(new ChatEntityResolver.Resolved(
+                        List.of(),
+                        List.of(new ChatEntityResolver.Named(fizikId, "TYT Fizik")),
+                        List.of()));
+
+        AdminChatResponse response = adminChatService.chat(TENANT, new AdminChatRequest(
+                "TYT Fizik ortalaması nedir?", null, matematikId, null));
+
+        assertThat(response.answer())
+                .contains("Matematik")
+                .contains("TYT Fizik")
+                .contains("bağlam filtresi");
+        assertThat(response.sources()).isEmpty();
+        verifyNoInteractions(ragRetrievalService, chatClient, toolService);
+    }
+
+    @Test
+    @DisplayName("buildScopeNote - aktif bağlam filtre etiketlerini ve 'kurum geneli' yasağını içerir")
+    void buildScopeNote_includesActiveFilterLabels() {
+        AdminChatService.ActiveFilters filters = new AdminChatService.ActiveFilters(
+                UUID.randomUUID(), "12-A", UUID.randomUUID(), "TYT Fizik", null, null);
+
+        String note = AdminChatService.buildScopeNote(ChatEntityResolver.Resolved.empty(), filters);
+
+        assertThat(note)
+                .contains("AKTİF BAĞLAM FİLTRESİ")
+                .contains("Sınıf filtresi: 12-A")
+                .contains("Ders filtresi: TYT Fizik")
+                .contains("kurum geneli");
     }
 }
