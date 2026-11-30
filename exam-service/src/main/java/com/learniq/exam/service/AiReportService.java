@@ -58,7 +58,19 @@ public class AiReportService {
         // 1. Öğrencinin zaten bu veriyle bir raporu var mı?
         Optional<AiReport> existingOwnReport = aiReportRepository.findByStudentIdAndDataHash(studentId, dataHash);
         if (existingOwnReport.isPresent()) {
-            return mapToDto(existingOwnReport.get());
+            AiReport existing = existingOwnReport.get();
+            if (existing.getStatus() != AiReport.ReportStatus.FAILED) {
+                return mapToDto(existing);
+            }
+            // Önceki rapor üretimi başarısız olduysa kaydı PENDING'e çekip Kafka'ya yeniden gönder.
+            existing.setStatus(AiReport.ReportStatus.PENDING);
+            existing.setSummary(null);
+            existing.setS3Key(null);
+            existing.setCompletedAt(null);
+            existing = aiReportRepository.save(existing);
+            publishReportRequestEvent(existing, studentId, dataPayload);
+            log.info("Başarısız AI Rapor yeniden kuyruğa alındı. reportId={}, Hash: {}", existing.getId(), dataHash);
+            return mapToDto(existing);
         }
 
         // 2. Başka bir öğrencinin aynı netlerle (aynı hash) hazırlanmış raporu var mı?
@@ -87,17 +99,20 @@ public class AiReportService {
                 .build();
         newReport = aiReportRepository.save(newReport);
 
-        // Kafka'ya asenkron talep gönder
+        publishReportRequestEvent(newReport, studentId, dataPayload);
+
+        log.info("Yeni AI Rapor talebi oluşturuldu. Hash: {}", dataHash);
+        return mapToDto(newReport);
+    }
+
+    private void publishReportRequestEvent(AiReport report, UUID studentId, String dataPayload) {
         Map<String, Object> event = new HashMap<>();
         event.put("eventType", "AI_REPORT_REQUESTED");
-        event.put("reportId", newReport.getId().toString());
+        event.put("reportId", report.getId().toString());
         event.put("studentId", studentId.toString());
         event.put("tenantId", com.learniq.common.tenant.TenantContext.getCurrentTenant());
         event.put("payloadData", dataPayload);
         com.learniq.exam.messaging.KafkaAfterCommit.send(kafkaTemplate, "ai-requests-topic", event);
-        
-        log.info("Yeni AI Rapor talebi oluşturuldu. Hash: {}", dataHash);
-        return mapToDto(newReport);
     }
 
     @Transactional(readOnly = true)

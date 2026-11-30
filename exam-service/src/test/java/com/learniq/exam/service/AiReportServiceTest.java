@@ -164,6 +164,33 @@ class AiReportServiceTest {
     }
 
     @Test
+    @DisplayName("Önceki rapor FAILED ise PENDING'e sıfırlanır ve Kafka'ya yeniden talep gönderilir")
+    void requestReport_existingFailedOwnReport_resetsToPendingAndRepublishes() {
+        when(examResultRepository.findByExamIdAndStudentId(EXAM_ID, STUDENT_ID))
+                .thenReturn(Optional.of(examResult(Exam.ExamStatus.FINALIZED, StudentExamResult.ResultStatus.APPROVED)));
+        when(subjectResultRepository.findByStudentIdAndExamId(STUDENT_ID, EXAM_ID)).thenReturn(List.of());
+        when(fingerprintService.generateHash(anyString())).thenReturn("failed-hash");
+
+        UUID reportId = UUID.randomUUID();
+        AiReport failed = AiReport.builder()
+                .id(reportId)
+                .studentId(STUDENT_ID)
+                .dataHash("failed-hash")
+                .status(AiReport.ReportStatus.FAILED)
+                .summary("old error")
+                .build();
+        when(aiReportRepository.findByStudentIdAndDataHash(STUDENT_ID, "failed-hash")).thenReturn(Optional.of(failed));
+        when(aiReportRepository.save(any(AiReport.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        AiReportResponseDto response = aiReportService.requestReport(EXAM_ID, STUDENT_ID);
+
+        assertEquals("PENDING", response.getStatus());
+        assertEquals(reportId.toString(), response.getId());
+        verify(aiReportRepository).save(failed);
+        verify(kafkaTemplate).send(eq("ai-requests-topic"), any(Map.class));
+    }
+
+    @Test
     @DisplayName("Sınav FINALIZED değilse IllegalStateException (repo'ya devam edilmez)")
     void requestReport_examNotFinalized_throws() {
         when(examResultRepository.findByExamIdAndStudentId(EXAM_ID, STUDENT_ID))
