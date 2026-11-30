@@ -15,13 +15,17 @@ import org.mockito.Mock;
 import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.openai.OpenAiChatOptions;
+import org.springframework.ai.retry.TransientAiException;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.web.client.RestClientException;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 
 import java.math.BigDecimal;
+import java.net.SocketTimeoutException;
 import java.time.LocalDate;
 import java.util.HashMap;
 import java.util.List;
@@ -170,5 +174,51 @@ class ReportGenerationServiceTest {
         verify(kafkaTemplate).send(eq("ai-report-completed"), eq("r1"), payloadCaptor.capture());
         assertTrue(payloadCaptor.getValue().contains("Gerçek özet satırı."),
                 "summary düz metin satırından çıkarılmalı: " + payloadCaptor.getValue());
+    }
+
+    @Test
+    @DisplayName("generateAndSaveExamReport - birincil model 503 verirse yedek modele düşer")
+    void generateAndSaveExamReport_primaryTransientError_fallsBackToSecondaryModel() {
+        ReflectionTestUtils.setField(reportGenerationService, "fallbackModels", List.of("gemini-flash-lite-latest"));
+        Map<String, Object> event = Map.of(
+                "reportId", "r-fb",
+                "studentId", "s1",
+                "tenantId", "t1",
+                "payloadData", "Total:106.25");
+
+        when(chatClient.prompt().user(anyString()).call().content())
+                .thenThrow(new TransientAiException("503 - high demand"));
+        when(chatClient.prompt().user(anyString()).options(any(OpenAiChatOptions.class)).call().content())
+                .thenReturn("# Yedek Model Raporu\nBaşarılı performans.");
+
+        reportGenerationService.generateAndSaveExamReport(event);
+
+        verify(s3Client).putObject(any(PutObjectRequest.class), any(RequestBody.class));
+        ArgumentCaptor<String> payloadCaptor = ArgumentCaptor.forClass(String.class);
+        verify(kafkaTemplate).send(eq("ai-report-completed"), eq("r-fb"), payloadCaptor.capture());
+        assertTrue(payloadCaptor.getValue().contains("Yedek Model Raporu"));
+    }
+
+    @Test
+    @DisplayName("generateAndSaveExamReport - SocketTimeoutException saran RestClientException gelirse yedek modele düşer")
+    void generateAndSaveExamReport_socketTimeoutRestClientException_fallsBackToSecondaryModel() {
+        ReflectionTestUtils.setField(reportGenerationService, "fallbackModels", List.of("gemini-flash-lite-latest"));
+        Map<String, Object> event = Map.of(
+                "reportId", "r-timeout",
+                "studentId", "s1",
+                "tenantId", "t1",
+                "payloadData", "Total:106.25");
+
+        when(chatClient.prompt().user(anyString()).call().content())
+                .thenThrow(new RestClientException("Error while extracting response", new SocketTimeoutException("Read timed out")));
+        when(chatClient.prompt().user(anyString()).options(any(OpenAiChatOptions.class)).call().content())
+                .thenReturn("# Zaman Aşımı Yedek Raporu\nBaşarılı performans.");
+
+        reportGenerationService.generateAndSaveExamReport(event);
+
+        verify(s3Client).putObject(any(PutObjectRequest.class), any(RequestBody.class));
+        ArgumentCaptor<String> payloadCaptor = ArgumentCaptor.forClass(String.class);
+        verify(kafkaTemplate).send(eq("ai-report-completed"), eq("r-timeout"), payloadCaptor.capture());
+        assertTrue(payloadCaptor.getValue().contains("Zaman Aşımı Yedek Raporu"));
     }
 }

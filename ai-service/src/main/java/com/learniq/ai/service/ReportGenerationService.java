@@ -2,12 +2,14 @@ package com.learniq.ai.service;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.learniq.ai.config.ChatClientConfig;
 import com.learniq.common.dto.ExamPerformanceDto;
 import com.learniq.common.dto.StudentTrendReportDto;
 import com.learniq.common.event.AiReportRequestedEvent;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.openai.OpenAiChatOptions;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
@@ -19,6 +21,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
@@ -35,6 +38,9 @@ public class ReportGenerationService {
     @Value("${aws.s3.bucket-name}")
     private String bucketName;
 
+    @Value("${ai.chat.fallback-models:}")
+    private List<String> fallbackModels = List.of();
+
     /**
      * Legacy/Trend AI Report generation (Yol B: Analytics flow)
      */
@@ -45,10 +51,7 @@ public class ReportGenerationService {
 
         log.debug("Prompt built: \n{}", prompt);
 
-        String aiResponse = chatClient.prompt()
-                .user(prompt)
-                .call()
-                .content();
+        String aiResponse = callWithFallback(prompt);
 
         log.info("AI report generated successfully. Length: {}", aiResponse.length());
 
@@ -69,10 +72,7 @@ public class ReportGenerationService {
 
         String prompt = buildExamPrompt(studentId, payloadData);
 
-        String aiResponse = chatClient.prompt()
-                .user(prompt)
-                .call()
-                .content();
+        String aiResponse = callWithFallback(prompt);
 
         log.info("AI exam report generated successfully for reportId: {}. Length: {}", reportId, aiResponse.length());
 
@@ -80,6 +80,43 @@ public class ReportGenerationService {
         String summary = extractSummary(aiResponse);
 
         publishCompletedEvent(reportId, s3Key, summary, studentId, tenantId);
+    }
+
+    private String callWithFallback(String prompt) {
+        try {
+            return chatClient.prompt()
+                    .user(prompt)
+                    .call()
+                    .content();
+        } catch (RuntimeException primaryError) {
+            if (!ChatClientConfig.isRetryableProviderError(primaryError)) {
+                throw primaryError;
+            }
+            RuntimeException lastError = primaryError;
+            if (fallbackModels != null) {
+                for (String fallbackModel : fallbackModels) {
+                    if (fallbackModel == null || fallbackModel.isBlank()) {
+                        continue;
+                    }
+                    String trimmed = fallbackModel.trim();
+                    log.warn("Birincil AI modeli gecici hata verdi ({}); yedek model deneniyor: {}",
+                            lastError.getMessage(), trimmed);
+                    try {
+                        return chatClient.prompt()
+                                .user(prompt)
+                                .options(OpenAiChatOptions.builder().withModel(trimmed).build())
+                                .call()
+                                .content();
+                    } catch (RuntimeException fallbackError) {
+                        if (!ChatClientConfig.isRetryableProviderError(fallbackError)) {
+                            throw fallbackError;
+                        }
+                        lastError = fallbackError;
+                    }
+                }
+            }
+            throw lastError;
+        }
     }
 
     private void publishCompletedEvent(String reportId, String s3Key, String summary, String studentId, String tenantId) {

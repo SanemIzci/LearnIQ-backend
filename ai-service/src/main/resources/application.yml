@@ -27,6 +27,13 @@ spring:
       pool-name: rag-pool
       maximum-pool-size: 5
   ai:
+    retry:
+      max-attempts: 2
+      on-client-errors: false
+      backoff:
+        initial-interval: 1000ms
+        multiplier: 2
+        max-interval: 2500ms
     openai:
       base-url: ${AI_CHAT_BASE_URL:https://openrouter.ai/api}
       api-key: ${OPENROUTER_API_KEY:${GEMINI_API_KEY:${AI_API_KEY:}}}
@@ -54,7 +61,8 @@ rag:
   chat:
     top-k: 5
     similarity-threshold: 0.30
-    at-risk-default-net-threshold: 15.0
+    at-risk-default-net-threshold: 60.0
+    at-risk-default-success-rate-threshold: 50.0
     # Boş = model filtresi yok (geçiş uyumluluğu). Model geçişinde imza listesi verilir.
     allowed-model-sigs: ${RAG_ALLOWED_MODEL_SIGS:}
 
@@ -80,7 +88,11 @@ spring:
   ai:
     openai:
       base-url: https://generativelanguage.googleapis.com/v1beta/openai
-      api-key: ${GEMINI_API_KEY:}
+      api-key: ${GEMINI_API_KEY:${RAG_EMBEDDING_API_KEY:}}
       chat:
         options:
-          model: gemini-1.5-flash
+          model: ${GEMINI_CHAT_MODEL:gemini-3.5-flash-lite}
+
+ai:
+  chat:
+    fallback-models: ${GEMINI_FALLBACK_MODELS:gemini-flash-lite-latest,gemini-3.8-flash,gemini-3.6-flash,gemini-flash-latest}
