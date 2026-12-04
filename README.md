@@ -87,12 +87,3 @@ cp env.example .env
 ./mvnw-java21.sh spring-boot:run -pl exam-service
 ./mvnw-java21.sh spring-boot:run -pl ai-service
 # Optional: ./mvnw-java21.sh spring-boot:run -pl ai-service -Dspring-boot.run.profiles=gemini
-```
-
----
-
-## 📚 Dev Tools & Docs
-
-- [`README-E2E.md`](README-E2E.md) & [`scripts/dev-tools/test-ai-flow.sh`](scripts/dev-tools/test-ai-flow.sh) — E2E verification & SQL seed scripts under [`scripts/dev-tools/`](scripts/dev-tools/)
-- [`docs/openapi.yaml`](docs/openapi.yaml) — OpenAPI specification
-- [`docs/rag-v3-implementation-report.md`](docs/rag-v3-implementation-report.md) & [`docs/backend-readiness-audit.md`](docs/backend-readiness-audit.md) — RAG & readiness docs
